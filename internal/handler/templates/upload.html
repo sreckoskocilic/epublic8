@@ -192,6 +192,7 @@
         .result { padding: 12px 14px; border-radius: 8px; display: none; margin-top: 12px; font-size: 13px; }
         .result.show { display: block; }
         .result.error { background: #fff0f0; border: 1px solid #fcc; color: #c0392b; }
+        .result.info { background: #f1f8e9; border: 1px solid #c5e1a5; color: #2e7d32; }
 
         /* ── Log box ── */
         .log-box { border: 1px solid #2d2d2d; border-radius: 10px; overflow: hidden; display: none; }
@@ -556,7 +557,12 @@
                     return;
                 }
                 analyzeData = await resp.json();
-                renderClusters(analyzeData);
+                if (analyzeData.text_layer) {
+                    analyzeData = null;
+                    showResult('info', 'PDF already contains text \u2014 converting directly, no OCR needed.');
+                } else {
+                    renderClusters(analyzeData);
+                }
                 analyzeBtn.style.display = 'none';
                 submitBtn.style.display = '';
                 submitBtn.disabled = false;

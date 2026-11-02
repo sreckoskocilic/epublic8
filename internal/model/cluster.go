@@ -8,7 +8,6 @@ import (
 	"unicode"
 )
 
-// FontCluster represents a group of text observations with similar font size.
 type FontCluster struct {
 	ID           int      `json:"id"`
 	MinH         float64  `json:"min_h"`
@@ -19,12 +18,12 @@ type FontCluster struct {
 	SampleTexts  []string `json:"sample_texts"`
 }
 
-// ClusterResult is returned by the analyze step.
 type ClusterResult struct {
 	Clusters     []FontCluster `json:"clusters"`
 	PageCount    int           `json:"page_count"`
 	SampledPages int           `json:"sampled_pages"`
 	Fingerprint  string        `json:"fingerprint"`
+	TextLayer    bool          `json:"text_layer"`
 }
 
 const (
@@ -36,15 +35,12 @@ const (
 )
 
 type indexedObs struct {
-	obs     visionObs
+	obs     ocrObs
 	pageIdx int
 	pageNum int
 }
 
-// ClusterObservations groups Vision OCR observations by font size using
-// natural-breaks clustering on bounding-box height. pageNumbers maps each
-// allObs index to the actual PDF page number; nil uses 1-based index.
-func ClusterObservations(allObs [][]visionObs, pageNumbers []int) ClusterResult {
+func ClusterObservations(allObs [][]ocrObs, pageNumbers []int) ClusterResult {
 	var indexed []indexedObs
 	for pi, pageObs := range allObs {
 		pn := pi + 1
@@ -63,6 +59,7 @@ func ClusterObservations(allObs [][]visionObs, pageNumbers []int) ClusterResult 
 			PageCount:    0,
 			SampledPages: len(allObs),
 			Fingerprint:  "",
+			TextLayer:    false,
 		}
 	}
 
@@ -88,6 +85,7 @@ func ClusterObservations(allObs [][]visionObs, pageNumbers []int) ClusterResult 
 		PageCount:    0,
 		SampledPages: len(allObs),
 		Fingerprint:  fingerprint,
+		TextLayer:    false,
 	}
 }
 
@@ -326,7 +324,6 @@ func labelClusters(clusters []FontCluster) {
 }
 
 func computeFingerprint(clusters []FontCluster) string {
-	// Use text from the largest-H cluster (headings).
 	if len(clusters) == 0 {
 		return ""
 	}
@@ -368,8 +365,7 @@ func normalizeFingerprint(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// classifyObs returns the cluster ID for a given observation based on H range.
-func classifyObs(o visionObs, clusters []FontCluster) int {
+func classifyObs(o ocrObs, clusters []FontCluster) int {
 	bestID := 0
 	bestDist := math.MaxFloat64
 	for _, c := range clusters {
@@ -386,9 +382,7 @@ func classifyObs(o visionObs, clusters []FontCluster) int {
 	return bestID
 }
 
-// FilterObsByCluster keeps only observations whose font-size cluster is in
-// selectedIDs. Returns filtered text and filtered obs, maintaining 1:1 alignment.
-func FilterObsByCluster(text string, obs []visionObs, selectedIDs []int, clusters []FontCluster) (string, []visionObs) {
+func FilterObsByCluster(text string, obs []ocrObs, selectedIDs []int, clusters []FontCluster) (string, []ocrObs) {
 	lines := strings.Split(text, "\n")
 	if len(lines) != len(obs) {
 		return text, obs
@@ -400,7 +394,7 @@ func FilterObsByCluster(text string, obs []visionObs, selectedIDs []int, cluster
 	}
 
 	var filteredLines []string
-	var filteredObs []visionObs
+	var filteredObs []ocrObs
 	for i, o := range obs {
 		cid := classifyObs(o, clusters)
 		if selected[cid] {
@@ -467,15 +461,12 @@ func sampleConsecutiveLines(g []indexedObs) []string {
 	return []string{fmt.Sprintf("p.%d:\n%s", pn, strings.Join(lines, "\n"))}
 }
 
-// detectRepeatingTopText finds text that appears as the topmost observation
-// on many pages — running headers mixed into a body-size cluster.
 func detectRepeatingTopText(pageGroups map[int][]indexedObs) map[string]bool {
 	topTextCounts := map[string]int{}
 	for _, obs := range pageGroups {
 		if len(obs) == 0 {
 			continue
 		}
-		// Find topmost obs (highest Y).
 		top := obs[0]
 		for _, o := range obs[1:] {
 			if o.obs.Y > top.obs.Y {

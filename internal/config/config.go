@@ -1,5 +1,3 @@
-// Package config provides configuration management with YAML file support
-// and environment variable fallback.
 package config
 
 import (
@@ -14,9 +12,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Config holds all configuration options for the service.
-// All fields have sensible defaults and can be overridden via config file
-// or environment variables (environment variables take precedence).
 type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	OCR      OCRConfig      `yaml:"ocr"`
@@ -27,91 +22,55 @@ type Config struct {
 	Metrics  MetricsConfig  `yaml:"metrics"`
 }
 
-// ServerConfig holds HTTP server settings.
 type ServerConfig struct {
+	HTTPHost string `yaml:"httpHost" env:"HTTP_HOST"`
 	HTTPPort string `yaml:"httpPort" env:"HTTP_PORT"`
 }
 
-// OCRConfig holds OCR processing settings.
 type OCRConfig struct {
-	// Concurrency controls the maximum number of concurrent OCR page workers.
-	// Defaults to GOMAXPROCS.
 	Concurrency int `yaml:"concurrency" env:"OCR_CONCURRENCY"`
 
-	// Languages is the ordered list of language codes for OCR (Vision and Tesseract).
-	// The first language in the list that is supported by the OCR system will be used.
-	// Example: ["srp_latn+hrv", "srp_latn", "eng"]
 	Languages []string `yaml:"languages" env:"OCR_LANGUAGES"`
 }
 
-// EPUBConfig holds EPUB generation settings.
 type EPUBConfig struct {
-	// ChapterWords sets the maximum words per chapter in the generated EPUB.
-	// Defaults to 1500.
 	ChapterWords int `yaml:"chapterWords" env:"EPUB_CHAPTER_WORDS"`
 
-	// OutputDir is the directory where generated EPUB files are stored.
-	// If empty, EPUBs are not persisted to disk.
 	OutputDir string `yaml:"outputDir" env:"OUTPUT_DIR"`
 }
 
-// CleanupConfig controls automatic cleanup of old EPUB files.
 type CleanupConfig struct {
-	// Enabled enables automatic cleanup of old EPUB files.
-	// Defaults to false (disabled).
 	Enabled bool `yaml:"enabled" env:"EPUB_CLEANUP_ENABLED"`
 
-	// RetentionHours controls how many hours old EPUBs are retained before deletion.
-	// Only used when Cleanup is enabled. Defaults to 24.
 	RetentionHours int `yaml:"retentionHours" env:"EPUB_RETENTION_HOURS"`
 
-	// IntervalHours controls how often the cleanup job runs.
-	// Only used when Cleanup is enabled. Defaults to 1.
 	IntervalHours int `yaml:"intervalHours" env:"EPUB_CLEANUP_INTERVAL_HOURS"`
 }
 
-// SecurityConfig holds security-related settings.
 type SecurityConfig struct {
-	// BasicAuth enables basic authentication for HTTP endpoints.
-	// Format: "username:password" or "username:hashed_password" ( bcrypt).
-	// Leave empty to disable authentication.
 	BasicAuth string `yaml:"basicAuth" env:"BASIC_AUTH"`
 
-	// AllowedHosts restricts requests to specific Host headers.
-	// Empty allows any host. Useful in production behind a reverse proxy.
 	AllowedHosts []string `yaml:"allowedHosts" env:"ALLOWED_HOSTS"`
 }
 
-// TracingConfig holds OpenTelemetry tracing configuration.
 type TracingConfig struct {
-	// Enabled enables OpenTelemetry tracing.
-	// Defaults to false (disabled).
 	Enabled bool `yaml:"enabled" env:"TRACING_ENABLED"`
 
-	// ServiceName is the name of the service for tracing.
-	// Defaults to "epublic8".
 	ServiceName string `yaml:"serviceName" env:"TRACING_SERVICE_NAME"`
 
-	// ConsoleExporter enables console output for tracing (useful for development).
-	// Defaults to true when enabled.
 	ConsoleExporter bool `yaml:"consoleExporter" env:"TRACING_CONSOLE_EXPORTER"`
 }
 
-// MetricsConfig holds Prometheus metrics configuration.
 type MetricsConfig struct {
-	// Enabled enables Prometheus metrics endpoint.
-	// Defaults to true (enabled).
 	Enabled bool `yaml:"enabled" env:"METRICS_ENABLED"`
 
-	// Path is the URL path for the metrics endpoint.
-	// Defaults to "/metrics".
 	Path string `yaml:"path" env:"METRICS_PATH"`
 }
 
-// Default returns a Config with all sensible default values.
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
+			HTTPHost: "127.0.0.1",
 			HTTPPort: "8080",
 		},
 		OCR: OCRConfig{
@@ -143,32 +102,24 @@ func Default() *Config {
 	}
 }
 
-// Load reads configuration from a YAML file and applies environment variable overrides.
-// If configPath is empty, it checks the CONFIG_PATH environment variable.
-// If neither is set, default values are returned.
-// Environment variables always take precedence over config file values.
 func Load(configPath string) (*Config, error) {
 	cfg := Default()
 
-	// Determine config file path
 	if configPath == "" {
 		configPath = os.Getenv("CONFIG_PATH")
 	}
 
-	// If no config file specified, return defaults (env vars will be applied below)
 	if configPath != "" {
 		data, err := os.ReadFile(configPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read config file %s: %w", configPath, err)
 		}
 
-		// First unmarshal to get base values
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("failed to parse config file %s: %w", configPath, err)
 		}
 	}
 
-	// Apply environment variable overrides
 	if err := applyEnvOverrides(cfg); err != nil {
 		return nil, fmt.Errorf("failed to apply environment overrides: %w", err)
 	}
@@ -176,15 +127,11 @@ func Load(configPath string) (*Config, error) {
 	return cfg, nil
 }
 
-// LoadFromFlag works like Load but also parses -config flag from command line.
-// The -config flag takes precedence over CONFIG_PATH env var.
 func LoadFromFlag() (*Config, error) {
 	configPath := flag.String("config", "", "Path to YAML config file (or set CONFIG_PATH env var)")
 
-	// Parse known flags only (don't error on unknown flags)
 	flag.Parse()
 
-	// If -config flag was provided, use it; otherwise fall back to Load() logic
 	flagConfigPath := ""
 	if flag.Parsed() && *configPath != "" {
 		flagConfigPath = *configPath
@@ -193,15 +140,14 @@ func LoadFromFlag() (*Config, error) {
 	return Load(flagConfigPath)
 }
 
-// applyEnvOverrides applies environment variable overrides to the config.
-// Environment variables take precedence over YAML config values.
 func applyEnvOverrides(cfg *Config) error {
-	// Server config
+	if v, ok := os.LookupEnv("HTTP_HOST"); ok {
+		cfg.Server.HTTPHost = v
+	}
 	if v := os.Getenv("HTTP_PORT"); v != "" {
 		cfg.Server.HTTPPort = v
 	}
 
-	// OCR config
 	if v := os.Getenv("OCR_CONCURRENCY"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
@@ -222,7 +168,6 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 	}
 
-	// EPUB config
 	if v := os.Getenv("EPUB_CHAPTER_WORDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
@@ -235,7 +180,6 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.EPUB.OutputDir = v
 	}
 
-	// Cleanup config
 	if v := os.Getenv("EPUB_CLEANUP_ENABLED"); v != "" {
 		cfg.Cleanup.Enabled = strings.ToLower(v) == "true" || v == "1"
 	}
@@ -256,7 +200,6 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 	}
 
-	// Security config
 	if v := os.Getenv("BASIC_AUTH"); v != "" {
 		cfg.Security.BasicAuth = v
 	}
@@ -270,7 +213,6 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.Security.AllowedHosts = hosts
 	}
 
-	// Tracing config
 	if v := os.Getenv("TRACING_ENABLED"); v != "" {
 		cfg.Tracing.Enabled = strings.ToLower(v) == "true" || v == "1"
 	}
@@ -281,7 +223,6 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.Tracing.ConsoleExporter = strings.ToLower(v) == "true" || v == "1"
 	}
 
-	// Metrics config
 	if v := os.Getenv("METRICS_ENABLED"); v != "" {
 		cfg.Metrics.Enabled = strings.ToLower(v) == "true" || v == "1"
 	}
@@ -292,10 +233,8 @@ func applyEnvOverrides(cfg *Config) error {
 	return nil
 }
 
-// String returns a YAML representation of the config (without sensitive values).
 func (c *Config) String() string {
-	// Create a copy for display (hide sensitive data).
-	// AllowedHosts is explicitly copied so the display path cannot mutate the original slice.
+	// Copy AllowedHosts so the display copy can't mutate the original slice.
 	displayCfg := *c
 	if len(c.Security.AllowedHosts) > 0 {
 		displayCfg.Security.AllowedHosts = make([]string, len(c.Security.AllowedHosts))

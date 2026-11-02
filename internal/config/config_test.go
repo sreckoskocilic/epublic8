@@ -380,3 +380,17 @@ func TestLoadInvalidEnvValues(t *testing.T) {
 		t.Errorf("expected default retentionHours, got %d", cfg.Cleanup.RetentionHours)
 	}
 }
+
+func TestHTTPHostDefaultsToLocalhostAndCanBeOverridden(t *testing.T) {
+	if got := Default().Server.HTTPHost; got != "127.0.0.1" {
+		t.Errorf("default HTTPHost = %q, want 127.0.0.1", got)
+	}
+	t.Setenv("HTTP_HOST", "0.0.0.0")
+	cfg := Default()
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.HTTPHost != "0.0.0.0" {
+		t.Errorf("HTTP_HOST override = %q, want 0.0.0.0", cfg.Server.HTTPHost)
+	}
+}

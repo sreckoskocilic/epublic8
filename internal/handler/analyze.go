@@ -23,6 +23,7 @@ type analyzeResponse struct {
 	SampledPages   int                 `json:"sampled_pages"`
 	Fingerprint    string              `json:"fingerprint"`
 	MatchedProfile *matchedProfileInfo `json:"matched_profile"`
+	TextLayer      bool                `json:"text_layer"`
 }
 
 type matchedProfileInfo struct {
@@ -36,7 +37,6 @@ func (h *WebHandler) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Per-IP rate limit, shared with handleUpload.
 	ip := clientIP(r)
 	limiterVal, ok := h.uploadLimiters.Load(ip)
 	if !ok {
@@ -47,7 +47,7 @@ func (h *WebHandler) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<30) // 1 GB limit
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<30)
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -58,7 +58,6 @@ func (h *WebHandler) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 
 	ct := header.Header.Get("Content-Type")
 	if ct != "application/pdf" && ct != "" {
-		// Also accept by extension (case-insensitive).
 		if !strings.HasSuffix(strings.ToLower(header.Filename), ".pdf") {
 			http.Error(w, "Only PDF files can be analyzed", http.StatusBadRequest)
 			return
@@ -95,7 +94,7 @@ func (h *WebHandler) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 
-	result, err := h.documentHandler.Processor.AnalyzePDF(ctx, tmpPath, pageFrom, pageTo, logf)
+	result, err := h.processor.AnalyzePDF(ctx, tmpPath, pageFrom, pageTo, logf)
 	if err != nil {
 		http.Error(w, sanitizeErrorMessage(fmt.Sprintf("Analysis failed: %v", err)), http.StatusInternalServerError)
 		return
@@ -107,6 +106,7 @@ func (h *WebHandler) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		SampledPages:   result.SampledPages,
 		Fingerprint:    result.Fingerprint,
 		MatchedProfile: nil,
+		TextLayer:      result.TextLayer,
 	}
 
 	if h.profileStore != nil {

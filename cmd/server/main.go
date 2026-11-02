@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -20,56 +18,7 @@ import (
 	"epublic8/internal/tracing"
 )
 
-const pidFile = "document-service.pid"
-
-func writePID() {
-	// Remove a stale PID file from a previous crash.
-	if data, err := os.ReadFile(pidFile); err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
-			if proc, err := os.FindProcess(pid); err == nil {
-				// Signal 0 checks existence without sending a real signal.
-				if proc.Signal(syscall.Signal(0)) != nil {
-					log.Printf("removing stale PID file (pid %d no longer running)", pid)
-					if err := os.Remove(pidFile); err != nil && !os.IsNotExist(err) {
-						log.Printf("warning: could not remove stale PID file: %v", err)
-					}
-				}
-			}
-		}
-	}
-	// Write to a temp file in the same directory, then rename atomically so
-	// another process cannot observe a partially-written PID file.
-	tmp, err := os.CreateTemp(".", ".pid-tmp-*")
-	if err != nil {
-		log.Printf("warning: could not create temp PID file: %v", err)
-		return
-	}
-	if _, err := fmt.Fprintf(tmp, "%d", os.Getpid()); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		log.Printf("warning: could not write PID file: %v", err)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		log.Printf("warning: could not close temp PID file: %v", err)
-		return
-	}
-	if err := os.Rename(tmp.Name(), pidFile); err != nil {
-		os.Remove(tmp.Name())
-		log.Printf("warning: could not rename PID file: %v", err)
-	}
-}
-
-func removePID() {
-	os.Remove(pidFile)
-}
-
 func main() {
-	writePID()
-	defer removePID()
-
-	// Load configuration from file and environment variables
 	cfg, err := config.LoadFromFlag()
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
@@ -77,7 +26,6 @@ func main() {
 
 	log.Printf("Using configuration:\n%s", cfg.String())
 
-	// Initialize tracing
 	tracingCleanup, err := tracing.Init(cfg.Tracing)
 	if err != nil {
 		log.Printf("warning: failed to initialize tracing: %v", err)
@@ -90,10 +38,9 @@ func main() {
 
 	model.LogToolAvailability(log.Printf)
 
-	docHandler := handler.NewDocumentHandler(cfg.OCR.Concurrency, cfg.OCR.Languages)
-	defer docHandler.Close()
+	processor := model.NewDocumentProcessor(cfg.OCR.Concurrency, cfg.OCR.Languages)
 
-	webHandler, err := handler.NewWebHandler(docHandler, cfg.EPUB.OutputDir, cfg.Security, cfg.Metrics, cfg.EPUB.ChapterWords)
+	webHandler, err := handler.NewWebHandler(processor, cfg.EPUB.OutputDir, cfg.Security, cfg.Metrics, cfg.EPUB.ChapterWords)
 	if err != nil {
 		log.Fatalf("failed to initialize web handler: %v", err)
 	}
@@ -101,12 +48,12 @@ func main() {
 
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	defer cleanupCancel()
-	if cfg.EPUB.OutputDir != "" && cfg.Cleanup.Enabled {
-		go cleanupLoop(cleanupCtx, cfg.EPUB.OutputDir, cfg.Cleanup.RetentionHours, cfg.Cleanup.IntervalHours)
+	if cfg.Cleanup.Enabled || cfg.EPUB.OutputDir == "" {
+		go cleanupLoop(cleanupCtx, webHandler.OutputDir(), cfg.Cleanup.RetentionHours, cfg.Cleanup.IntervalHours)
 	}
 
 	httpServer := &http.Server{
-		Addr:              ":" + cfg.Server.HTTPPort,
+		Addr:              net.JoinHostPort(cfg.Server.HTTPHost, cfg.Server.HTTPPort),
 		Handler:           metrics.Middleware(cfg.Metrics.Path, http.HandlerFunc(webHandler.ServeHTTP)),
 		ReadTimeout:       10 * time.Minute,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -114,7 +61,7 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
-		log.Printf("HTTP server listening on :%s", cfg.Server.HTTPPort)
+		log.Printf("HTTP server listening on %s", httpServer.Addr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("failed to serve http: %v", err)
 		}
@@ -123,20 +70,23 @@ func main() {
 	log.Printf("Document Processing Service ready: http://localhost:%s", cfg.Server.HTTPPort)
 	log.Printf("  OCR Languages: %v", cfg.OCR.Languages)
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
-	log.Println("Shutting down...")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	log.Println("Shutting down, waiting for running conversions (signal again to force)...")
+	ctx, cancel := context.WithTimeout(context.Background(), handler.ProcessTimeout+30*time.Second)
 	defer cancel()
+	go func() {
+		<-sigCh
+		log.Println("Forced shutdown")
+		cancel()
+	}()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP shutdown error: %v", err)
 	}
 }
 
-// cleanupLoop deletes EPUBs older than retentionHours from
-// dir, running every intervalHours. Exits on ctx cancel.
 func cleanupLoop(ctx context.Context, dir string, retentionHours, intervalHours int) {
 	if retentionHours <= 0 {
 		retentionHours = 24

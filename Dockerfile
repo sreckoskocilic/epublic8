@@ -10,7 +10,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags "-X epublic8/internal/handler.Version=${VERSION} -X epublic8/internal/handler.Commit=${COMMIT} -X epublic8/internal/handler.BuildTime=${BUILD_TIME}" \
-    -o document-service ./cmd/server
+    -o epublic8 ./cmd/server
 
 FROM debian:bookworm-slim
 
@@ -23,13 +23,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && adduser --disabled-password --gecos "" appuser
 
-COPY --from=builder /app/document-service /usr/local/bin/document-service
+COPY --from=builder /app/epublic8 /usr/local/bin/epublic8
 
 USER appuser
+
+ENV HTTP_HOST=0.0.0.0
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf http://localhost:8080/health/live > /dev/null || exit 1
 
-ENTRYPOINT ["document-service"]
+ENTRYPOINT ["epublic8"]

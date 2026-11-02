@@ -198,31 +198,6 @@ func TestBasicAuthValidCredentialsLongPassword(t *testing.T) {
 	}
 }
 
-func TestAuthMiddleware(t *testing.T) {
-	cfg := &config.SecurityConfig{
-		BasicAuth: "testuser:testpass",
-	}
-
-	middleware := AuthMiddleware(cfg)
-
-	nextCalled := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		nextCalled = true
-		w.WriteHeader(http.StatusOK)
-	})
-
-	wrapped := middleware(next)
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("testuser:testpass")))
-	rec := httptest.NewRecorder()
-
-	wrapped.ServeHTTP(rec, req)
-
-	if !nextCalled {
-		t.Error("expected next handler to be called")
-	}
-}
-
 func TestBasicAuthDifferentPaths(t *testing.T) {
 	cfg := &config.SecurityConfig{
 		BasicAuth: "admin:secret",

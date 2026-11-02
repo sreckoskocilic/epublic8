@@ -22,82 +22,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// defaultOCRConcurrency returns the default OCR concurrency limit.
-// Defaults to GOMAXPROCS; override via NewDocumentProcessor.
 func defaultOCRConcurrency() int {
 	return max(1, runtime.GOMAXPROCS(0))
 }
 
-// visionOCR is the lazily-compiled macOS Vision framework OCR binary.
-// It is initialised once via visionOCROnce on the first OCR request.
-var (
-	visionOCROnce sync.Once
-	visionOCRBin  string // empty string means Vision OCR is unavailable
-)
-
-// initVisionOCR compiles ocr/vision_ocr.swift with swiftc (macOS only).
-// On success visionOCRBin is set to the path of the compiled binary.
-// Failures are silently ignored so Tesseract remains the fallback.
-func initVisionOCR() {
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	// Find swiftc.
-	swiftc, err := exec.LookPath("swiftc")
-	if err != nil {
-		return
-	}
-	// Search candidate root directories for ocr/vision_ocr.swift.
-	// We check both the working directory and the directory of the running
-	// executable (walking up in each case), so the search works for both
-	// `go run` invocations (where the binary lives in a temp dir) and deployed
-	// binaries sitting next to the project root.
-	roots := []string{}
-	if cwd, err := os.Getwd(); err == nil {
-		roots = append(roots, cwd)
-	}
-	if exe, err := os.Executable(); err == nil {
-		roots = append(roots, filepath.Dir(exe))
-	}
-	src := ""
-	for _, root := range roots {
-		for dir := root; dir != "/" && dir != "."; dir = filepath.Dir(dir) {
-			candidate := filepath.Join(dir, "ocr", "vision_ocr.swift")
-			if _, err := os.Stat(candidate); err == nil {
-				src = candidate
-				break
-			}
-		}
-		if src != "" {
-			break
-		}
-	}
-	if src == "" {
-		return
-	}
-	// Compile into a temp binary that lives for the process lifetime.
-	binFile, err := os.CreateTemp("", "vision_ocr_*")
-	if err != nil {
-		return
-	}
-	binPath := binFile.Name()
-	binFile.Close()
-	os.Remove(binPath) // swiftc will create it
-
-	compileCtx, compileCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer compileCancel()
-	cmd := exec.CommandContext(compileCtx, swiftc, "-O", src, "-o", binPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		// Log compilation failure at WARN level - Tesseract remains the fallback.
-		errors.LogWarn("Vision OCR compilation failed: %s (using Tesseract fallback)", string(out))
-		os.Remove(binPath)
-		return
-	}
-	visionOCRBin = binPath
-}
-
-// LogToolAvailability logs which external tools (pdftotext, tesseract, etc.)
-// are present on PATH. Call once at server startup for operational visibility.
 func LogToolAvailability(logf func(string, ...any)) {
 	tools := []string{"pdftotext", "pdffonts", "pdfinfo", "pdfimages", "pdftoppm", "tesseract"}
 	for _, t := range tools {
@@ -107,96 +35,43 @@ func LogToolAvailability(logf func(string, ...any)) {
 			logf("tool available: %s", t)
 		}
 	}
-	visionOCROnce.Do(initVisionOCR)
-	if visionOCRBin != "" {
-		logf("tool available: vision_ocr (macOS native OCR)")
-	} else {
-		logf("tool unavailable: vision_ocr (Tesseract will be used for OCR)")
-	}
 }
 
-// tesseractLangToVision maps Tesseract language codes to BCP-47 tags accepted
-// by the macOS Vision framework. Croatian ("hr") is the closest supported
-// language to Serbian Latin; it covers the same diacritic set.
-var tesseractLangToVision = map[string]string{
-	"srp_latn+hrv": "hr",
-	"srp_latn":     "hr",
-	"hrv":          "hr",
-	"eng":          "en-US",
-}
-
-// extractImageTextVision runs the Vision OCR binary on imgPath and returns
-// only the recognised text. Use runVisionOCR (in figures.go) when bounding
-// boxes are also needed (e.g., figure detection).
-func extractImageTextVision(ctx context.Context, imgPath, tesseractLang string) string {
-	return runVisionOCR(ctx, imgPath, tesseractLang).Text
-}
-
-// footnoteMarkerRe matches lines that begin a footnote section. Three forms:
-//
-//	"1"       — standalone digit (pdftotext separates marker from text)
-//	"8Cf."    — digit glued directly to capital letter (Tesseract OCR)
-//	"14 Of"   — digit + space + capital letter (Tesseract OCR)
+// Footnote marker forms: "1" (pdftotext), "8Cf." and "14 Of" (Tesseract).
 var footnoteMarkerRe = regexp.MustCompile(`^\d{1,3}(\s*$|\s*[A-Z])`)
 
-// ProcessOptions controls how a document is processed.
 type ProcessOptions struct {
-	SmartOCR       bool // detect encoding issues / scan fonts; fall back to OCR
-	ForceOCR       bool // always render pages via OCR, skip embedded text entirely
-	StripHeaders   bool // remove running headers from paginated PDFs
-	StripFootnotes bool // strip footnote sections from page bottoms
-	StripCaptions   bool          // remove art image descriptions and sidebar notes (e.g. LIFELINE)
-	IncludeClusters []int         // cluster IDs to include; nil = no cluster filtering
-	ClusterDefs     []FontCluster // cluster definitions from analyze step
-	TextOnly        bool          // skip embedded image extraction
-	PageFrom       int  // first page to process (1-based, 0 = start)
-	PageTo         int  // last page to process (1-based, 0 = end)
-}
-
-// DefaultProcessOptions returns sensible defaults: smart-OCR on, headers and
-// footnotes stripped, images extracted, force-OCR off.
-func DefaultProcessOptions() ProcessOptions {
-	return ProcessOptions{
-		SmartOCR:        true,
-		StripHeaders:    true,
-		StripFootnotes:  true,
-		ForceOCR:        false,
-		StripCaptions:   false,
-		IncludeClusters: nil,
-		ClusterDefs:     nil,
-		TextOnly:        false,
-		PageFrom:        0,
-		PageTo:          0,
-	}
+	SmartOCR        bool
+	ForceOCR        bool
+	StripHeaders    bool
+	StripFootnotes  bool
+	StripCaptions   bool
+	IncludeClusters []int
+	ClusterDefs     []FontCluster
+	TextOnly        bool
+	PageFrom        int
+	PageTo          int
 }
 
 type DocumentProcessor struct {
-	// OCRConcurrencyLimit bounds the total concurrent OCR page workers across
-	// all active conversions. If zero, defaults to GOMAXPROCS.
 	OCRConcurrencyLimit int
 
-	// OCRLanguages is the ordered list of language codes for OCR (Vision and Tesseract).
-	// The first language in the list that is supported by the OCR system will be used.
-	// If empty, defaults to ["srp_latn+hrv", "srp_latn", "eng"].
 	OCRLanguages []string
+
+	ocrSem chan struct{}
 }
 
-// PDFImage holds a single image extracted from a PDF.
 type PDFImage struct {
-	Name          string // filename used inside the EPUB (e.g. "img001.png")
+	Name          string
 	Data          []byte
-	MimeType      string  // "image/jpeg" or "image/png"
-	PageNum       int     // 1-based page number in the source PDF
-	FigNum        int     // figure number (e.g. 82 for "Fig. 82"); 0 if not a figure
-	Caption       string  // figure caption text; empty if not a figure
-	WidthFraction float64 // fraction of page width (0..1]; 0 means unset (full width)
+	MimeType      string
+	PageNum       int
+	FigNum        int
+	Caption       string
+	WidthFraction float64
 }
 
-// extractPDFImages uses pdfimages to extract embedded images from pdfPath.
-// Returns nil when pdfimages is not available, on any error, or when all
-// images are smaller than 64×64 px (icons / bullets / noise).
 func extractPDFImages(ctx context.Context, pdfPath string, opts ProcessOptions, logf func(string, ...any)) []PDFImage {
-	// List images first to obtain page numbers and dimensions.
 	listArgs := []string{"-list"}
 	if opts.PageFrom > 0 {
 		listArgs = append(listArgs, "-f", strconv.Itoa(opts.PageFrom))
@@ -211,7 +86,6 @@ func extractPDFImages(ctx context.Context, pdfPath string, opts ProcessOptions, 
 		return nil
 	}
 	lines := strings.Split(string(listOut), "\n")
-	// Need header + separator + at least one data line.
 	if len(lines) < 3 {
 		return nil
 	}
@@ -261,7 +135,6 @@ func extractPDFImages(ctx context.Context, pdfPath string, opts ProcessOptions, 
 		logf("extractPDFImages: failed to read temp dir: %v", err)
 		return nil
 	}
-	// Sort entries so their order matches the sequential index from pdfimages.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	var images []PDFImage
@@ -279,11 +152,9 @@ func extractPDFImages(ctx context.Context, pdfPath string, opts ProcessOptions, 
 			mimeType = "image/jpeg"
 		default:
 			metaIdx++
-			continue // skip PPM/PBM that slipped through
+			continue
 		}
-		// Skip tiny images (icons, bullets, noise) and 1-bit black-and-white
-		// bitmaps. bpc=1 images in PDFs are almost always scan artifacts
-		// (borders, formula outlines, stray marks) rather than real content.
+		// 1-bit images in PDFs are almost always scan artifacts, not content.
 		if metaIdx < len(metas) {
 			m := metas[metaIdx]
 			if m.w < 64 || m.h < 64 || m.bpc == 1 {
@@ -318,18 +189,15 @@ func extractPDFImages(ctx context.Context, pdfPath string, opts ProcessOptions, 
 	return images
 }
 
-// ProcessResult holds the output of document processing.
 type ProcessResult struct {
 	ExtractedText string
 	PageCount     int
-	Images        []PDFImage // populated by ProcessDocumentFromPath for PDFs; nil from ProcessDocument
+	Images        []PDFImage
 	ProcessingMs  int64
-	Language      string // BCP-47 language tag derived from OCR language config
+	Language      string
 }
 
-// ocrLangToBCP47 converts a Tesseract language code to a BCP-47 tag.
 func ocrLangToBCP47(lang string) string {
-	// Combined codes like "srp_latn+hrv" → use first part.
 	if idx := strings.Index(lang, "+"); idx >= 0 {
 		lang = lang[:idx]
 	}
@@ -345,13 +213,11 @@ func ocrLangToBCP47(lang string) string {
 	}
 }
 
-// defaultOCRLanguages returns the default OCR languages if none specified.
 func defaultOCRLanguages() []string {
 	return []string{"srp_latn+hrv", "srp_latn", "eng"}
 }
 
 func NewDocumentProcessor(ocrConcurrencyLimit int, ocrLanguages []string) *DocumentProcessor {
-	// Vision OCR binary is compiled lazily via visionOCROnce in LogToolAvailability.
 	limit := ocrConcurrencyLimit
 	if limit <= 0 {
 		limit = defaultOCRConcurrency()
@@ -363,158 +229,22 @@ func NewDocumentProcessor(ocrConcurrencyLimit int, ocrLanguages []string) *Docum
 	return &DocumentProcessor{
 		OCRConcurrencyLimit: limit,
 		OCRLanguages:        languages,
+		ocrSem:              make(chan struct{}, limit),
 	}
 }
 
-func (p *DocumentProcessor) ProcessDocument(ctx context.Context, content []byte, mimeType string, opts ProcessOptions, logf func(string, ...any)) (*ProcessResult, error) {
-	ctx, span := tracing.StartSpan(ctx, "ProcessDocument",
-		trace.WithAttributes(
-			attribute.String("document.mime_type", mimeType),
-			attribute.Int("document.size_bytes", len(content)),
-		),
-	)
-	defer span.End()
+// A bare subset prefix is not enough: every embedded subset font has one.
+var scanFontRe = regexp.MustCompile(`^(?:[A-Z]{6}\+)?(?:F[0-9a-f]{6,}|GlyphLessFont)$`)
 
-	start := time.Now()
-	lang := "und"
-	if len(p.OCRLanguages) > 0 {
-		lang = ocrLangToBCP47(p.OCRLanguages[0])
-	}
-	result := &ProcessResult{
-		ExtractedText: p.extractText(ctx, content, mimeType, opts, logf),
-		PageCount:     1,
-		Language:      lang,
-		ProcessingMs:  time.Since(start).Milliseconds(),
-		Images:        nil,
-	}
-	span.SetAttributes(
-		attribute.Int("result.text_length", len(result.ExtractedText)),
-		attribute.Int64("result.processing_ms", result.ProcessingMs),
-	)
-	return result, nil
-}
-
-func (p *DocumentProcessor) extractText(ctx context.Context, content []byte, mimeType string, opts ProcessOptions, logf func(string, ...any)) string {
-	switch mimeType {
-	case "application/pdf":
-		return p.extractPDFText(ctx, content, opts, logf)
-	case "image/png", "image/jpeg", "image/tiff":
-		return p.extractImageText(ctx, content, logf)
-	case "text/plain", "text/markdown", "text/html", "application/octet-stream":
-		return string(content)
-	default:
-		logf("extractText: unrecognised MIME type %q, treating as plain text", mimeType)
-		return string(content)
-	}
-}
-
-// writeTempFile writes content to a new temp file with the given name pattern
-// and returns its path. The caller must os.Remove the path when done.
-func writeTempFile(pattern string, content []byte, logf func(string, ...any)) (string, error) {
-	f, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return "", err
-	}
-	path := f.Name()
-	if _, err := f.Write(content); err != nil {
-		if cerr := f.Close(); cerr != nil {
-			logf("warning: failed to close temp file after write error: %v", cerr)
-		}
-		os.Remove(path)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		logf("warning: failed to close temp file: %v", err)
-	}
-	return path, nil
-}
-
-// runTesseractOCR tries each language in langs against imgPath using Tesseract.
-// Returns the first non-empty result and the language used, or ("", "") on failure.
-func runTesseractOCR(ctx context.Context, imgPath string, langs []string, logf func(string, ...any)) (text, usedLang string) {
-	ocrBase := imgPath + "_tess"
-	for _, lang := range langs {
-		cmd := exec.CommandContext(ctx, "tesseract", imgPath, ocrBase, "-l", lang)
-		// Pin Tesseract/OpenMP to one thread per worker; concurrency is already
-		// bounded by the OCR semaphore, so per-process threads would oversubscribe.
-		cmd.Env = append(os.Environ(), "OMP_NUM_THREADS=1")
-		if cmd.Run() != nil {
-			continue
-		}
-		data, err := os.ReadFile(ocrBase + ".txt")
-		if rerr := os.Remove(ocrBase + ".txt"); rerr != nil && !os.IsNotExist(rerr) {
-			if logf != nil {
-				logf("warning: failed to remove OCR tmp file: %v", rerr)
-			}
-		}
-		if err != nil {
-			if logf != nil {
-				logf("warning: failed to read OCR output: %v", err)
-			}
-			continue
-		}
-		if strings.TrimSpace(string(data)) != "" {
-			return string(data), lang
-		}
-	}
-	return "", ""
-}
-
-func (p *DocumentProcessor) extractPDFText(ctx context.Context, content []byte, opts ProcessOptions, logf func(string, ...any)) string {
-	path, err := writeTempFile("pdf_*.pdf", content, logf)
-	if err != nil {
-		errors.LogWarn("extractPDFText: failed to write temp file: %v", err)
-		return "[PDF Error: failed to write temporary file]"
-	}
-	defer os.Remove(path)
-	text, _, _ := p.extractPDFTextFromPath(ctx, path, opts, logf)
-	return text
-}
-
-// extractImageText OCRs a raw image (PNG/JPEG/TIFF) by writing it to a temp
-// file and running Vision OCR (macOS) or Tesseract as fallback.
-func (p *DocumentProcessor) extractImageText(ctx context.Context, content []byte, logf func(string, ...any)) string {
-	path, err := writeTempFile("img_ocr_*", content, logf)
-	if err != nil {
-		errors.LogWarn("extractImageText: failed to write temp file: %v", err)
-		return "[Image OCR Error: failed to write temporary file]"
-	}
-	defer os.Remove(path)
-
-	for _, lang := range p.OCRLanguages {
-		if t := extractImageTextVision(ctx, path, lang); t != "" {
-			logf("Image OCR engine=vision:%s chars=%d", lang, len(t))
-			return t
-		}
-	}
-
-	// Tesseract fallback.
-	if t, lang := runTesseractOCR(ctx, path, p.OCRLanguages, logf); t != "" {
-		logf("Image OCR engine=tesseract:%s chars=%d", lang, len(t))
-		return t
-	}
-	return "[Image OCR: no text recognised]"
-}
-
-// scanFontRe matches the auto-generated font-subset names that macOS Quartz and
-// Adobe Acrobat emit when baking OCR output into a searchable scan PDF.
-// Format: six uppercase letters + "+" + arbitrary suffix (e.g. "AAAAAB+Fd431742").
-var scanFontRe = regexp.MustCompile(`^[A-Z]{6}\+`)
-
-// parsePDFFonts runs pdffonts on pdfPath once and returns:
-//   - hasUnmapped: any font uses Custom encoding with no ToUnicode map (pdftotext will garble)
-//   - likelyScan:  all named fonts use auto-generated subset names (scan-to-PDF re-OCR candidate)
 func parsePDFFonts(ctx context.Context, pdfPath string) (hasUnmapped, likelyScan bool) {
 	out, err := exec.CommandContext(ctx, "pdffonts", pdfPath).Output()
 	if err != nil {
 		return false, false
 	}
 	lines := strings.Split(string(out), "\n")
-	// Need at least: header line, separator line, one data line.
 	if len(lines) < 3 {
 		return false, false
 	}
-	// Derive column start positions from the separator line (groups of dashes).
 	// Columns: name(0) type(1) encoding(2) emb(3) sub(4) uni(5) object(6)
 	sep := lines[1]
 	var colStarts []int
@@ -557,17 +287,59 @@ func parsePDFFonts(ctx context.Context, pdfPath string) (hasUnmapped, likelyScan
 			}
 		}
 	}
-	likelyScan = total > 0 && scan == total
-	// Single font of any kind = likely OCR layer (real books use multiple fonts).
-	if !likelyScan && total == 1 {
-		likelyScan = true
-	}
+	likelyScan = total > 0 && scan == total || mostPagesAreImages(ctx, pdfPath)
 	return hasUnmapped, likelyScan
 }
 
-// extractPDFTextFromPath returns the text, any embedded images, and the page
-// count from pdfPath. Page count is 0 on the pdftotext path (caller must call
-// pdfPageCount separately); it is set when OCR is used.
+func mostPagesAreImages(ctx context.Context, pdfPath string) bool {
+	pages := pdfPageCount(ctx, pdfPath)
+	pageWidth := pdfPageWidth(ctx, pdfPath)
+	if pages == 0 || pageWidth <= 0 {
+		return false
+	}
+	out, err := exec.CommandContext(ctx, "pdfimages", "-list", pdfPath).Output()
+	if err != nil {
+		return false
+	}
+	return countFullPageImages(string(out), pageWidth)*10 >= pages*8
+}
+
+func countFullPageImages(list string, pageWidthPts float64) int {
+	covered := map[string]bool{}
+	for _, line := range strings.Split(list, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 14 || f[2] != "image" {
+			continue
+		}
+		width, err1 := strconv.ParseFloat(f[3], 64)
+		ppi, err2 := strconv.ParseFloat(f[12], 64)
+		if err1 != nil || err2 != nil || ppi <= 0 {
+			continue
+		}
+		if width/ppi*72 >= 0.8*pageWidthPts {
+			covered[f[0]] = true
+		}
+	}
+	return len(covered)
+}
+
+func pdfPageWidth(ctx context.Context, pdfPath string) float64 {
+	out, err := exec.CommandContext(ctx, "pdfinfo", pdfPath).Output()
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Page size:"); ok {
+			if f := strings.Fields(rest); len(f) > 0 {
+				w, _ := strconv.ParseFloat(f[0], 64)
+				return w
+			}
+		}
+	}
+	return 0
+}
+
+// Page count is 0 on the pdftotext path; only the OCR path sets it.
 func (p *DocumentProcessor) extractPDFTextFromPath(ctx context.Context, pdfPath string, opts ProcessOptions, logf func(string, ...any)) (string, []PDFImage, int) {
 	runOCR := func() (string, []PDFImage, int) {
 		if ocr, figs, n := p.extractPDFTextOCR(ctx, pdfPath, opts, logf); ocr != "" {
@@ -584,8 +356,11 @@ func (p *DocumentProcessor) extractPDFTextFromPath(ctx context.Context, pdfPath 
 	}
 
 	if len(opts.IncludeClusters) > 0 && len(opts.ClusterDefs) > 0 {
-		logf("Cluster filtering enabled, using OCR for bounding-box data")
-		return runOCR()
+		if !p.HasUsableTextLayer(ctx, pdfPath, opts.PageFrom, opts.PageTo) {
+			logf("Cluster filtering enabled, using OCR for bounding-box data")
+			return runOCR()
+		}
+		logf("PDF has a usable text layer, ignoring cluster filter")
 	}
 
 	if opts.SmartOCR {
@@ -644,7 +419,6 @@ func (p *DocumentProcessor) extractPDFTextFromPath(ctx context.Context, pdfPath 
 		return p.processFootnotes(extracted, opts), nil, 0
 	}
 
-	// Native-text PDF: extract embedded images unless text-only mode.
 	var images []PDFImage
 	if !opts.TextOnly {
 		images = extractPDFImages(ctx, pdfPath, opts, logf)
@@ -652,10 +426,6 @@ func (p *DocumentProcessor) extractPDFTextFromPath(ctx context.Context, pdfPath 
 	return p.processFootnotes(extracted, opts), images, 0
 }
 
-// ProcessDocumentFromPath processes a file already on disk.
-// For PDFs this avoids writing content to a second temp file.
-// smartOCR enables upfront font-encoding detection via pdffonts to skip
-// directly to OCR when Custom-encoded fonts are found.
 func (p *DocumentProcessor) ProcessDocumentFromPath(ctx context.Context, filePath, mimeType string, opts ProcessOptions, logf func(string, ...any)) (*ProcessResult, error) {
 	ctx, span := tracing.StartSpan(ctx, "ProcessDocumentFromPath",
 		trace.WithAttributes(
@@ -684,7 +454,7 @@ func (p *DocumentProcessor) ProcessDocumentFromPath(ctx context.Context, filePat
 		if err != nil {
 			return nil, fmt.Errorf("read file: %w", err)
 		}
-		extractedText = p.extractText(ctx, content, mimeType, opts, logf)
+		extractedText = string(content)
 	}
 	lang := "und"
 	if len(p.OCRLanguages) > 0 {
@@ -706,15 +476,43 @@ func (p *DocumentProcessor) ProcessDocumentFromPath(ctx context.Context, filePat
 	return result, nil
 }
 
-// hasGarbledCEEncoding detects when a PDF font maps Central European characters
-// to ASCII positions, causing pdftotext to produce garbled output. Different
-// fonts use different mappings — common patterns seen in Bosnian/Croatian/Serbian PDFs:
-//   - !="#$ replacing diacritics (immediate signal)
-//   - digits 2, 7, 9 or / appearing inside words (e.g. "izme9u"=između, "dolaze2i"=dolazeći)
-//
-// It samples four 500-rune windows spread across the document (start, 25%,
-// 50%, 75%) so that garbling that begins after a clean English preface is
-// still detected. Total scan budget is ~2000 runes.
+func (p *DocumentProcessor) HasUsableTextLayer(ctx context.Context, pdfPath string, pageFrom, pageTo int) bool {
+	hasUnmapped, likelyScan := parsePDFFonts(ctx, pdfPath)
+	if hasUnmapped || likelyScan {
+		return false
+	}
+	pages := pdfPageCount(ctx, pdfPath)
+	if pages == 0 {
+		return false
+	}
+	args := []string{}
+	if pageFrom > 0 && pageFrom <= pages {
+		args = append(args, "-f", strconv.Itoa(pageFrom))
+	} else {
+		pageFrom = 1
+	}
+	if pageTo > 0 && pageTo <= pages {
+		args = append(args, "-l", strconv.Itoa(pageTo))
+	} else {
+		pageTo = pages
+	}
+	if pageTo < pageFrom {
+		return false
+	}
+	args = append(args, pdfPath, "-")
+	out, err := exec.CommandContext(ctx, "pdftotext", args...).Output()
+	if err != nil {
+		return false
+	}
+	text := strings.TrimSpace(string(out))
+	const minCharsPerPage = 100
+	if len([]rune(text)) < minCharsPerPage*(pageTo-pageFrom+1) {
+		return false
+	}
+	return !p.hasGarbledCEEncoding(text)
+}
+
+// Some CE fonts map diacritics to !"#$ or to 2, 7, 9, / inside words ("izme9u").
 func (p *DocumentProcessor) hasGarbledCEEncoding(text string) bool {
 	runes := []rune(text)
 	n := len(runes)
@@ -730,7 +528,7 @@ func (p *DocumentProcessor) hasGarbledCEEncoding(text string) bool {
 	var prevEnd int
 	for _, start := range offsets {
 		if start < prevEnd {
-			start = prevEnd // skip already-scanned region
+			start = prevEnd
 		}
 		if start >= n {
 			break
@@ -745,7 +543,7 @@ func (p *DocumentProcessor) hasGarbledCEEncoding(text string) bool {
 			}
 			switch r {
 			case '!', '"', '#', '$':
-				return true // immediate strong signal
+				return true
 			case '2', '7', '9', '/':
 				suspiciousCount++
 				if suspiciousCount >= 2 {
@@ -757,7 +555,6 @@ func (p *DocumentProcessor) hasGarbledCEEncoding(text string) bool {
 	return false
 }
 
-// pdfPageCount returns the number of pages in the PDF using pdfinfo.
 func pdfPageCount(ctx context.Context, pdfPath string) int {
 	out, err := exec.CommandContext(ctx, "pdfinfo", pdfPath).Output()
 	if err != nil {
@@ -774,13 +571,9 @@ func pdfPageCount(ctx context.Context, pdfPath string) int {
 	return 0
 }
 
-// AnalyzePDF samples evenly-spaced pages from a PDF, runs Vision OCR, and
-// clusters the observations by font size. Returns a ClusterResult for the
-// frontend to display. Requires Vision OCR (macOS).
 func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, pageFrom, pageTo int, logf func(string, ...any)) (*ClusterResult, error) {
-	visionOCROnce.Do(initVisionOCR)
-	if visionOCRBin == "" {
-		return nil, fmt.Errorf("vision OCR not available (macOS only)")
+	if _, err := exec.LookPath("tesseract"); err != nil {
+		return nil, fmt.Errorf("tesseract not available")
 	}
 
 	pageCount := pdfPageCount(ctx, pdfPath)
@@ -799,6 +592,17 @@ func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, page
 	rangeLen := rangeEnd - rangeStart + 1
 	if rangeLen <= 0 {
 		return nil, fmt.Errorf("invalid page range %d–%d", pageFrom, pageTo)
+	}
+
+	if p.HasUsableTextLayer(ctx, pdfPath, rangeStart, rangeEnd) {
+		logf("Analyze: PDF has a usable text layer, skipping OCR analysis")
+		return &ClusterResult{
+			Clusters:     nil,
+			PageCount:    pageCount,
+			SampledPages: 0,
+			Fingerprint:  "",
+			TextLayer:    true,
+		}, nil
 	}
 
 	const maxSamplePages = 20
@@ -820,12 +624,12 @@ func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, page
 	}
 
 	type analyzePageResult struct {
-		obs     []visionObs
+		obs     []ocrObs
 		pageNum int
 	}
 	results := make([]analyzePageResult, len(samplePages))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	sem := p.ocrSem
 
 	for idx, pg := range samplePages {
 		wg.Add(1)
@@ -853,7 +657,7 @@ func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, page
 			}
 
 			for _, lang := range langs {
-				vr := runVisionOCR(ctx, imgPath, lang)
+				vr := runOCR(ctx, imgPath, lang)
 				if len(vr.Obs) > 0 {
 					results[i] = analyzePageResult{obs: vr.Obs, pageNum: pageNum}
 					logf("Analyze: page %d → %d observations", pageNum, len(vr.Obs))
@@ -864,7 +668,7 @@ func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, page
 	}
 	wg.Wait()
 
-	var allObs [][]visionObs
+	var allObs [][]ocrObs
 	var obsPageNums []int
 	for _, r := range results {
 		if len(r.obs) > 0 {
@@ -904,7 +708,6 @@ func (p *DocumentProcessor) AnalyzePDF(ctx context.Context, pdfPath string, page
 	return &result, nil
 }
 
-// pickSamplePages returns up to n evenly-spaced page numbers from [1, total].
 func pickSamplePages(total, n int) []int {
 	if total <= n {
 		pages := make([]int, total)
@@ -917,7 +720,6 @@ func pickSamplePages(total, n int) []int {
 	for i := range n {
 		pages[i] = 1 + i*(total-1)/(n-1)
 	}
-	// Deduplicate (can happen with small totals).
 	seen := map[int]bool{}
 	var unique []int
 	for _, p := range pages {
@@ -929,9 +731,6 @@ func pickSamplePages(total, n int) []int {
 	return unique
 }
 
-// extractPDFTextOCR renders each PDF page to an image, runs OCR, and detects
-// figures via Vision observation bounding boxes.
-// Returns the full text, any cropped figure images, and the page count.
 func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath string, opts ProcessOptions, logf func(string, ...any)) (string, []PDFImage, int) {
 	pageCount := pdfPageCount(ctx, pdfPath)
 	if pageCount == 0 {
@@ -945,9 +744,6 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Render all pages in a single pdftoppm call (batch mode) instead of
-	// one process per page. This reduces process spawn overhead significantly
-	// for large PDFs.
 	firstPage := 1
 	lastPage := pageCount
 	if opts.PageFrom > 0 {
@@ -974,8 +770,7 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 		return "", nil, 0
 	}
 
-	// Create a semaphore for OCR concurrency limiting.
-	ocrSem := make(chan struct{}, p.OCRConcurrencyLimit)
+	ocrSem := p.ocrSem
 
 	type pageResult struct {
 		text string
@@ -984,8 +779,7 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 	results := make([]pageResult, actualPages)
 	var wg sync.WaitGroup
 
-	// pdftoppm zero-pads page numbers based on total page count:
-	// 1-9 pages → 1 digit, 10-99 → 2 digits, 100-999 → 3 digits, etc.
+	// pdftoppm zero-pads page numbers to the digit count of the last page.
 	padWidth := len(strconv.Itoa(pageCount))
 
 	for i := range actualPages {
@@ -1013,13 +807,12 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 
 			ocrStart := time.Now()
 
-			// Try Vision first: returns text + bounding boxes for figure detection.
 			for _, lang := range p.OCRLanguages {
-				vr := runVisionOCR(ctx, imgPath, lang)
+				vr := runOCR(ctx, imgPath, lang)
 				if vr.Text == "" {
 					continue
 				}
-				usedLang = "vision:" + lang
+				usedLang = "tesseract:" + lang
 				pageText = vr.Text
 				if len(opts.IncludeClusters) > 0 && len(opts.ClusterDefs) > 0 {
 					pageText, _ = FilterObsByCluster(pageText, vr.Obs, opts.IncludeClusters, opts.ClusterDefs)
@@ -1034,13 +827,7 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 				}
 				break
 			}
-
-			// Tesseract fallback (no figure detection).
 			if pageText == "" {
-				if t, lang := runTesseractOCR(ctx, imgPath, p.OCRLanguages, nil); t != "" {
-					usedLang = "tesseract:" + lang
-					pageText = t
-				}
 				logf("OCR page %d/%d engine=%s", pdfPage, lastPage, usedLang)
 			}
 
@@ -1055,23 +842,19 @@ func (p *DocumentProcessor) extractPDFTextOCR(ctx context.Context, pdfPath strin
 	var allFigs []PDFImage
 	for _, r := range results {
 		allText.WriteString(r.text)
-		allText.WriteString("\f") // page separator — enables processFootnotes per-page
+		allText.WriteString("\f")
 		allFigs = append(allFigs, r.figs...)
 	}
 	return allText.String(), allFigs, actualPages
 }
 
 func (p *DocumentProcessor) processFootnotes(text string, opts ProcessOptions) string {
-	// Process each page independently so footnote markers on one page
-	// don't incorrectly consume content from subsequent pages.
-	// Without form feeds we have no page boundaries and cannot safely
-	// distinguish footnotes from body text.
+	// Without form feeds footnotes can't be told apart from body text.
 	if !strings.Contains(text, "\f") {
 		return text
 	}
 	pages := strings.Split(text, "\f")
 
-	// Detect repeated headers/footers across pages before stripping.
 	var headers, footers map[string]bool
 	if opts.StripHeaders && len(pages) > 2 {
 		headers, footers = detectRepeatingHeadersFooters(pages[1:])
@@ -1090,15 +873,11 @@ func (p *DocumentProcessor) processFootnotes(text string, opts ProcessOptions) s
 		}
 		processed = append(processed, page)
 	}
-	return strings.Join(processed, "\n")
+	return strings.Join(processed, "\f")
 }
 
-// pageNumOnlyRe matches a block that is just a page number.
 var pageNumOnlyRe = regexp.MustCompile(`^\d+$`)
 
-// detectRepeatingHeadersFooters scans the top and bottom of each page to find
-// text that repeats across many pages. Repeated text at the top = running header,
-// at the bottom = running footer. No assumptions about case or formatting.
 func detectRepeatingHeadersFooters(pages []string) (headers, footers map[string]bool) {
 	const maxTopBlocks = 5
 	const maxBottomBlocks = 3
@@ -1166,8 +945,6 @@ func detectRepeatingHeadersFooters(pages []string) (headers, footers map[string]
 	return headers, footers
 }
 
-// nonEmptyBlocks splits a page into blank-line-separated blocks (pdftotext style)
-// or single-newline lines (OCR style) and returns non-empty entries.
 func nonEmptyBlocks(page string) []string {
 	var blocks []string
 	if strings.Contains(page, "\n\n") {
@@ -1186,21 +963,17 @@ func nonEmptyBlocks(page string) []string {
 	return blocks
 }
 
-// stripDetectedHeaders removes known repeated headers/footers and bare page
-// numbers from a page.
 func stripDetectedHeaders(page string, headers, footers map[string]bool) string {
 	blocks := nonEmptyBlocks(page)
 	if len(blocks) == 0 {
 		return page
 	}
 
-	// Determine separator style.
 	sep := "\n"
 	if strings.Contains(page, "\n\n") {
 		sep = "\n\n"
 	}
 
-	// Strip from top: page numbers and detected headers.
 	start := 0
 	for start < len(blocks) {
 		b := blocks[start]
@@ -1211,7 +984,6 @@ func stripDetectedHeaders(page string, headers, footers map[string]bool) string 
 		break
 	}
 
-	// Strip from bottom: page numbers and detected footers.
 	end := len(blocks)
 	for end > start {
 		b := blocks[end-1]
@@ -1228,15 +1000,13 @@ func stripDetectedHeaders(page string, headers, footers map[string]bool) string 
 	return strings.Join(blocks[start:end], sep)
 }
 
-
 func (p *DocumentProcessor) processPageFootnotes(text string) string {
 	lines := strings.Split(text, "\n")
 	total := len(lines)
 
-	// Only scan the bottom 30% of the page for footnote markers.
 	footnoteScanStart := (total * 7) / 10
 	if footnoteScanStart < 5 {
-		return text // page too short to have detectable footnotes
+		return text
 	}
 
 	for i, line := range lines {
@@ -1245,34 +1015,20 @@ func (p *DocumentProcessor) processPageFootnotes(text string) string {
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" && footnoteMarkerRe.MatchString(trimmed) {
-			// Cut here: return only the body text above the footnote section.
 			return strings.Join(lines[:i], "\n")
 		}
 	}
 	return text
 }
 
-func (p *DocumentProcessor) Close() error {
-	// visionOCRBin lives in os.TempDir() and is cleaned by the OS on reboot.
-	// Removing it here races with in-flight OCR goroutines during shutdown.
-	return nil
-}
-
-// IsLoaded returns true when the required processing tools are available.
-func (p *DocumentProcessor) IsLoaded() bool {
-	_, pdfErr := exec.LookPath("pdftotext")
-	_, tessErr := exec.LookPath("tesseract")
-	return pdfErr == nil || tessErr == nil
-}
-
 type EPUBGenerator struct {
-	MaxWordsPerChapter int // maximum words per chapter; defaults to 1500
+	MaxWordsPerChapter int
 }
 
 type EPUBChapter struct {
 	Title   string
 	Content string
-	Images  []PDFImage // images belonging to this chapter, in page order
+	Images  []PDFImage
 }
 
 type EPUBResult struct {
@@ -1283,8 +1039,6 @@ type EPUBResult struct {
 	ProcessingMs int64
 }
 
-// NewEPUBGenerator creates a new EPUBGenerator with the given max words per chapter.
-// If maxWordsPerChapter is <= 0, the default (1500) is used.
 func NewEPUBGenerator(maxWordsPerChapter int) *EPUBGenerator {
 	if maxWordsPerChapter <= 0 {
 		maxWordsPerChapter = 1500
@@ -1292,10 +1046,6 @@ func NewEPUBGenerator(maxWordsPerChapter int) *EPUBGenerator {
 	return &EPUBGenerator{MaxWordsPerChapter: maxWordsPerChapter}
 }
 
-// GenerateFromText splits text into chapters and distributes images across them
-// proportionally by page number. totalPages is the page count of the source PDF
-// (used to map image.PageNum to a chapter index); pass 0 when no images.
-// language is the BCP-47 tag for the EPUB metadata (e.g. "hr", "en", "sr").
 func (g *EPUBGenerator) GenerateFromText(text string, images []PDFImage, totalPages int, title, author, language string) (*EPUBResult, error) {
 	start := time.Now()
 
@@ -1317,8 +1067,6 @@ func (g *EPUBGenerator) GenerateFromText(text string, images []PDFImage, totalPa
 	}, nil
 }
 
-// assignImagesToChapters distributes images across chapters proportionally.
-// Each image is placed in the chapter that corresponds to its source page.
 func assignImagesToChapters(chapters []EPUBChapter, images []PDFImage, totalPages int) {
 	n := len(chapters)
 	if totalPages <= 0 {
@@ -1326,7 +1074,6 @@ func assignImagesToChapters(chapters []EPUBChapter, images []PDFImage, totalPage
 		totalPages = 1
 	}
 	for i, img := range images {
-		// Map page number (1-based) to chapter index (0-based).
 		idx := int((int64(img.PageNum) - 1) * int64(n) / int64(totalPages))
 		if idx < 0 {
 			idx = 0
@@ -1337,27 +1084,89 @@ func assignImagesToChapters(chapters []EPUBChapter, images []PDFImage, totalPage
 	}
 }
 
-// isHeadingCandidate performs a cheap pre-check to filter out lines that
-// clearly cannot be chapter headings before running the full regex.
+var numberedLineRe = regexp.MustCompile(`^(\D{0,20}?)(\d{1,3}|[IVXLCDM]{1,8})(\D{0,20})$`)
+
+// Page and chapter numbers often share a shape, so runs hitting most pages are dropped.
+func detectNumberedHeadings(lines []string, pageCount int) (headings, pageNumbers map[int]bool) {
+	type hit struct{ line, n int }
+	byShape := map[string][]hit{}
+	for i, line := range lines {
+		m := numberedLineRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		n := parseChapterNumber(m[2])
+		if n <= 0 {
+			continue
+		}
+		shape := strings.ToLower(m[1]) + "#" + strings.ToLower(m[3])
+		byShape[shape] = append(byShape[shape], hit{line: i, n: n})
+	}
+	const minChapters = 3
+	var best []int
+	pageNumbers = map[int]bool{}
+	for _, hits := range byShape {
+		for len(hits) >= minChapters {
+			var run []int
+			var rest []hit
+			for _, h := range hits {
+				if h.n == len(run)+1 {
+					run = append(run, h.line)
+				} else {
+					rest = append(rest, h)
+				}
+			}
+			if 2*len(run) > pageCount && pageCount > 2*minChapters {
+				for _, l := range run {
+					pageNumbers[l] = true
+				}
+				hits = rest
+				continue
+			}
+			if len(run) >= minChapters && (len(run) > len(best) || len(run) == len(best) && run[0] < best[0]) {
+				best = run
+			}
+			break
+		}
+	}
+	headings = make(map[int]bool, len(best))
+	for _, l := range best {
+		headings[l] = true
+	}
+	return headings, pageNumbers
+}
+
+func parseChapterNumber(s string) int {
+	if n, err := strconv.Atoi(s); err == nil {
+		return n
+	}
+	values := map[rune]int{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+	total, prev := 0, 0
+	for i := len(s) - 1; i >= 0; i-- {
+		v := values[rune(s[i])]
+		if v < prev {
+			total -= v
+		} else {
+			total += v
+			prev = v
+		}
+	}
+	return total
+}
+
 func isHeadingCandidate(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
 	r := []rune(s)
 	first := r[0]
-	// Headings start with: uppercase ASCII, uppercase Cyrillic, uppercase Latin extended,
-	// or a digit (for "Chapter 1" patterns).
 	return (first >= 'A' && first <= 'Z') ||
 		(first >= 'А' && first <= 'Я') ||
 		(first >= 0x00C0 && first <= 0x024F) ||
 		(first >= '0' && first <= '9')
 }
 
-// chapterHeadingRe matches chapter heading patterns:
-//   - Keyword (Glava/Poglavlje/Deo/etc.) followed strictly by Arabic digits or uppercase
-//     Roman numerals — ensures "Glava mu je..." (normal sentences) don't match.
-//   - Standalone uppercase Roman numerals on their own line.
-//   - Known all-caps section words (UVOD, PREDGOVOR, DIO PRVI, etc.).
+// Keywords need digits or Roman numerals after them so "Glava mu je..." doesn't match.
 var chapterHeadingRe = regexp.MustCompile(
 	`^(?i:glava|poglavlje|deo|dio|chapter|part)\s+(?:\d+|[IVXLCDM]{1,8})(?:\s+.{0,40})?$` +
 		`|^[IVXLCDM]{1,8}\.?\s*$` +
@@ -1366,12 +1175,10 @@ var chapterHeadingRe = regexp.MustCompile(
 )
 
 func (g *EPUBGenerator) splitIntoChapters(text string) []EPUBChapter {
-	// First try to split on real chapter headings.
 	if chapters := g.splitOnHeadings(text); len(chapters) > 1 {
 		return chapters
 	}
-	// Fall back to word-count based splitting.
-	return g.splitByWordCount(text)
+	return g.splitByWordCount(strings.ReplaceAll(text, "\f", "\n"))
 }
 
 func (g *EPUBGenerator) splitOnHeadings(text string) []EPUBChapter {
@@ -1379,15 +1186,18 @@ func (g *EPUBGenerator) splitOnHeadings(text string) []EPUBChapter {
 	var currentTitle string
 	var currentContent strings.Builder
 
-	// Pre-allocate content builder with a reasonable estimate.
 	currentContent.Grow(len(text) / 4)
 
-	for _, line := range strings.Split(text, "\n") {
+	pageCount := strings.Count(text, "\f") + 1
+	lines := strings.Split(strings.ReplaceAll(text, "\f", "\n"), "\n")
+	numbered, pageNumbers := detectNumberedHeadings(lines, pageCount)
+	for i, line := range lines {
+		if pageNumbers[i] {
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
-		// Cheap pre-check: skip lines that are too long or too short to be headings,
-		// or that don't start with an uppercase letter or digit.
-		if len(trimmed) > 0 && len(trimmed) <= 80 && isHeadingCandidate(trimmed) && chapterHeadingRe.MatchString(trimmed) {
-			if currentContent.Len() > 0 {
+		if numbered[i] || len(trimmed) > 0 && len(trimmed) <= 80 && isHeadingCandidate(trimmed) && chapterHeadingRe.MatchString(trimmed) {
+			if strings.TrimSpace(currentContent.String()) != "" {
 				title := currentTitle
 				if title == "" {
 					title = "Početak"
@@ -1406,7 +1216,7 @@ func (g *EPUBGenerator) splitOnHeadings(text string) []EPUBChapter {
 		}
 	}
 
-	if currentContent.Len() > 0 {
+	if strings.TrimSpace(currentContent.String()) != "" {
 		title := currentTitle
 		if title == "" {
 			title = "Sadržaj"
@@ -1425,7 +1235,7 @@ func (g *EPUBGenerator) splitByWordCount(text string) []EPUBChapter {
 	var chapters []EPUBChapter
 	paragraphs := strings.Split(text, "\n\n")
 	var current strings.Builder
-	current.Grow(g.MaxWordsPerChapter * 6) // ~6 bytes per word average
+	current.Grow(g.MaxWordsPerChapter * 6)
 	chapterCount := 1
 	wordCount := 0
 

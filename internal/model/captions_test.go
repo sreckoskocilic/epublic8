@@ -8,7 +8,7 @@ import (
 func TestFilterSmallFontText(t *testing.T) {
 	// Simulate a page with body text (H=0.020) and captions (H=0.012).
 	// median H = 0.020, threshold = 0.015 → captions filtered.
-	obs := []visionObs{
+	obs := []ocrObs{
 		{T: "Italian Renaissance", X: 0.1, Y: 0.9, W: 0.5, H: 0.035},
 		{T: "The period saw great innovation in art.", X: 0.1, Y: 0.8, W: 0.8, H: 0.020},
 		{T: "Artists developed new techniques for", X: 0.1, Y: 0.75, W: 0.8, H: 0.020},
@@ -52,7 +52,7 @@ func TestFilterSmallFontText(t *testing.T) {
 }
 
 func TestFilterSmallFontTextTooFewObs(t *testing.T) {
-	obs := []visionObs{
+	obs := []ocrObs{
 		{T: "Short page", X: 0.1, Y: 0.9, W: 0.3, H: 0.02},
 	}
 	text := "Short page"
@@ -63,7 +63,7 @@ func TestFilterSmallFontTextTooFewObs(t *testing.T) {
 }
 
 func TestFilterSmallFontTextMismatch(t *testing.T) {
-	obs := []visionObs{
+	obs := []ocrObs{
 		{T: "A", X: 0, Y: 0.9, W: 0.1, H: 0.02},
 		{T: "B", X: 0, Y: 0.8, W: 0.1, H: 0.02},
 		{T: "C", X: 0, Y: 0.7, W: 0.1, H: 0.02},
@@ -78,7 +78,7 @@ func TestFilterSmallFontTextMismatch(t *testing.T) {
 }
 
 func TestFilterSmallFontTextUniformSize(t *testing.T) {
-	obs := []visionObs{
+	obs := []ocrObs{
 		{T: "Line one", X: 0.1, Y: 0.9, W: 0.5, H: 0.020},
 		{T: "Line two", X: 0.1, Y: 0.85, W: 0.5, H: 0.020},
 		{T: "Line three", X: 0.1, Y: 0.80, W: 0.5, H: 0.020},

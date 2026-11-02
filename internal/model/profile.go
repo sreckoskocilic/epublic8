@@ -12,7 +12,6 @@ import (
 	"unicode"
 )
 
-// Profile stores cluster selections for a previously-analyzed book.
 type Profile struct {
 	Fingerprint string        `json:"fingerprint"`
 	Title       string        `json:"title"`
@@ -22,13 +21,11 @@ type Profile struct {
 	LastUsedAt  time.Time     `json:"last_used_at"`
 }
 
-// ProfileStore manages profile persistence via JSON files.
 type ProfileStore struct {
 	dir string
 	mu  sync.RWMutex
 }
 
-// NewProfileStore creates a store backed by dir. Creates dir if needed.
 func NewProfileStore(dir string) (*ProfileStore, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("create profile dir: %w", err)
@@ -36,7 +33,6 @@ func NewProfileStore(dir string) (*ProfileStore, error) {
 	return &ProfileStore{dir: dir, mu: sync.RWMutex{}}, nil
 }
 
-// Save writes a profile to disk, keyed by fingerprint hash.
 func (s *ProfileStore) Save(p Profile) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,8 +44,6 @@ func (s *ProfileStore) Save(p Profile) error {
 	return os.WriteFile(path, data, 0600)
 }
 
-// Match finds the best matching profile for a fingerprint using fuzzy
-// word-trigram Jaccard similarity. Returns nil if no match above threshold.
 func (s *ProfileStore) Match(fingerprint string) (*Profile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -90,29 +84,6 @@ func (s *ProfileStore) Match(fingerprint string) (*Profile, bool) {
 	return nil, false
 }
 
-// List returns all saved profiles.
-func (s *ProfileStore) List() ([]Profile, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return nil, err
-	}
-	var profiles []Profile
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		p, err := s.loadProfile(filepath.Join(s.dir, e.Name()))
-		if err != nil {
-			continue
-		}
-		profiles = append(profiles, *p)
-	}
-	return profiles, nil
-}
-
 func (s *ProfileStore) loadProfile(path string) (*Profile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -131,9 +102,7 @@ func (s *ProfileStore) profilePath(fingerprint string) string {
 	return filepath.Join(s.dir, name)
 }
 
-// wordSet splits text into individual words for fuzzy matching.
-// Word-level Jaccard is more OCR-tolerant than trigrams: a single
-// misspelled word only removes one element instead of three.
+// Word sets, not trigrams: one OCR typo drops one element instead of three.
 func wordSet(text string) map[string]bool {
 	words := tokenize(text)
 	result := make(map[string]bool, len(words))

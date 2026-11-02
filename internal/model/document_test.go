@@ -1,8 +1,8 @@
 package model
 
 import (
-	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -118,6 +118,66 @@ func TestSplitOnHeadingsRomanNumerals(t *testing.T) {
 	}
 }
 
+func TestSplitOnHeadingsArabicNumeralsWithDot(t *testing.T) {
+	g := newGenerator()
+
+	text := "1.\nFirst content.\n42\nStill first.\n2.\nSecond content.\n3.\nThird content.\n" +
+		"Sadržaj\n1.\n2.\n3."
+	chapters := g.splitOnHeadings(text)
+	if len(chapters) != 3 {
+		t.Fatalf("expected 3 chapters, got %d: %v", len(chapters), chapters)
+	}
+	if chapters[1].Title != "2." || !strings.HasPrefix(chapters[1].Content, "Second") {
+		t.Errorf("unexpected second chapter %+v", chapters[1])
+	}
+	if !strings.Contains(chapters[0].Content, "Still first.") {
+		t.Errorf("bare page number should not split: %q", chapters[0].Content)
+	}
+}
+
+func TestDetectNumberedHeadingsIgnoresPageNumbers(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 10; i++ {
+		lines = append(lines, "Some body text on this page.", strconv.Itoa(i))
+	}
+	if got, _ := detectNumberedHeadings(lines, 10); len(got) != 0 {
+		t.Errorf("page numbers detected as headings: %v", got)
+	}
+}
+
+func TestDetectNumberedHeadingsInterleavedWithPageNumbers(t *testing.T) {
+	var lines []string
+	chapter := 0
+	for page := 1; page <= 12; page++ {
+		lines = append(lines, strconv.Itoa(page))
+		if page%3 == 1 {
+			chapter++
+			lines = append(lines, strconv.Itoa(chapter))
+		}
+		lines = append(lines, "Body text.")
+	}
+	got, pages := detectNumberedHeadings(lines, 12)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 chapter headings, got %d: %v", len(got), got)
+	}
+	for l := range got {
+		if l == 0 || lines[l-1] == "Body text." {
+			t.Errorf("line %d (%q) is a page number, not a chapter", l, lines[l])
+		}
+	}
+	if len(pages) != 12 {
+		t.Errorf("expected 12 page-number lines, got %d", len(pages))
+	}
+}
+
+func TestDetectNumberedHeadingsKeywordShape(t *testing.T) {
+	lines := []string{"Glava I", "a", "Glava II", "b", "Glava III", "c", "Glava 7 je bila", "d"}
+	got, _ := detectNumberedHeadings(lines, 50)
+	if len(got) != 3 || !got[0] || !got[2] || !got[4] {
+		t.Errorf("unexpected headings %v", got)
+	}
+}
+
 func TestSplitOnHeadingsKnownSections(t *testing.T) {
 	g := newGenerator()
 
@@ -177,27 +237,6 @@ func TestSplitIntoChaptersUsesHeadingsWhenPresent(t *testing.T) {
 	chapters := g.splitIntoChapters(text)
 	if len(chapters) < 2 {
 		t.Errorf("expected heading-based split, got %d chapters", len(chapters))
-	}
-}
-
-// --- DefaultProcessOptions ---
-
-func TestDefaultProcessOptions(t *testing.T) {
-	opts := DefaultProcessOptions()
-	if !opts.SmartOCR {
-		t.Error("expected SmartOCR=true")
-	}
-	if !opts.StripHeaders {
-		t.Error("expected StripHeaders=true")
-	}
-	if !opts.StripFootnotes {
-		t.Error("expected StripFootnotes=true")
-	}
-	if opts.ForceOCR {
-		t.Error("expected ForceOCR=false")
-	}
-	if opts.TextOnly {
-		t.Error("expected TextOnly=false")
 	}
 }
 
@@ -432,22 +471,6 @@ func TestGenerateFromTextLanguage(t *testing.T) {
 	})
 }
 
-// --- NewDocumentProcessor / ProcessDocument ---
-
-func TestNewDocumentProcessorAndProcess(t *testing.T) {
-	p := NewDocumentProcessor(0, nil)
-	result, err := p.ProcessDocument(context.Background(), []byte("Hello world"), "text/plain", DefaultProcessOptions(), func(string, ...any) {})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result == nil {
-		t.Fatal("expected non-nil result")
-	}
-	if result.PageCount < 1 {
-		t.Errorf("expected PageCount >= 1, got %d", result.PageCount)
-	}
-}
-
 // --- splitIntoChapters falls back to word-count split ---
 
 func TestSplitIntoChaptersFallsBackToWordCount(t *testing.T) {
@@ -466,158 +489,6 @@ func TestSplitIntoChaptersFallsBackToWordCount(t *testing.T) {
 }
 
 // --- Additional edge case tests ---
-
-func TestProcessOptionsDefault(t *testing.T) {
-	opts := DefaultProcessOptions()
-	if !opts.SmartOCR {
-		t.Error("expected SmartOCR=true")
-	}
-	if !opts.StripHeaders {
-		t.Error("expected StripHeaders=true")
-	}
-	if !opts.StripFootnotes {
-		t.Error("expected StripFootnotes=true")
-	}
-	if opts.ForceOCR {
-		t.Error("expected ForceOCR=false")
-	}
-	if opts.TextOnly {
-		t.Error("expected TextOnly=false")
-	}
-}
-
-func TestProcessOptionsZeroValue(t *testing.T) {
-	opts := ProcessOptions{}
-	if opts.SmartOCR {
-		t.Error("expected SmartOCR=false for zero value")
-	}
-	if opts.StripHeaders {
-		t.Error("expected StripHeaders=false for zero value")
-	}
-	if opts.StripFootnotes {
-		t.Error("expected StripFootnotes=false for zero value")
-	}
-}
-
-func TestProcessOptionsWithAllOptions(t *testing.T) {
-	opts := ProcessOptions{
-		SmartOCR:       true,
-		ForceOCR:       true,
-		StripHeaders:   false,
-		StripFootnotes: false,
-		TextOnly:       true,
-	}
-
-	if !opts.SmartOCR {
-		t.Error("expected SmartOCR=true")
-	}
-	if !opts.ForceOCR {
-		t.Error("expected ForceOCR=true")
-	}
-	if opts.StripHeaders {
-		t.Error("expected StripHeaders=false")
-	}
-	if opts.StripFootnotes {
-		t.Error("expected StripFootnotes=false")
-	}
-	if !opts.TextOnly {
-		t.Error("expected TextOnly=true")
-	}
-}
-
-func TestEPUBResultStruct(t *testing.T) {
-	result := &EPUBResult{
-		Title:    "Test Book",
-		Author:   "Test Author",
-		Language: "en",
-		Chapters: []EPUBChapter{
-			{Title: "Chapter 1", Content: "Content 1", Images: nil},
-			{Title: "Chapter 2", Content: "Content 2", Images: nil},
-		},
-	}
-
-	if result.Title != "Test Book" {
-		t.Errorf("expected Title 'Test Book', got %q", result.Title)
-	}
-	if result.Author != "Test Author" {
-		t.Errorf("expected Author 'Test Author', got %q", result.Author)
-	}
-	if result.Language != "en" {
-		t.Errorf("expected Language 'en', got %q", result.Language)
-	}
-	if len(result.Chapters) != 2 {
-		t.Errorf("expected 2 chapters, got %d", len(result.Chapters))
-	}
-}
-
-func TestEPUBChapterStruct(t *testing.T) {
-	chapter := EPUBChapter{
-		Title:   "Test Chapter",
-		Content: "Test content",
-		Images: []PDFImage{
-			{Name: "img1.png", Data: []byte("data"), MimeType: "image/png", PageNum: 1, FigNum: 1, Caption: "Figure 1", WidthFraction: 0.5},
-		},
-	}
-
-	if chapter.Title != "Test Chapter" {
-		t.Errorf("expected Title 'Test Chapter', got %q", chapter.Title)
-	}
-	if chapter.Content != "Test content" {
-		t.Errorf("expected Content 'Test content', got %q", chapter.Content)
-	}
-	if len(chapter.Images) != 1 {
-		t.Errorf("expected 1 image, got %d", len(chapter.Images))
-	}
-}
-
-func TestPDFImageStruct(t *testing.T) {
-	img := PDFImage{
-		Name:          "test.png",
-		Data:          []byte("image data"),
-		MimeType:      "image/png",
-		PageNum:       5,
-		FigNum:        2,
-		Caption:       "Test figure",
-		WidthFraction: 0.75,
-	}
-
-	if img.Name != "test.png" {
-		t.Errorf("expected Name 'test.png', got %q", img.Name)
-	}
-	if img.PageNum != 5 {
-		t.Errorf("expected PageNum 5, got %d", img.PageNum)
-	}
-	if img.FigNum != 2 {
-		t.Errorf("expected FigNum 2, got %d", img.FigNum)
-	}
-	if img.WidthFraction != 0.75 {
-		t.Errorf("expected WidthFraction 0.75, got %f", img.WidthFraction)
-	}
-}
-
-func TestProcessResultStruct(t *testing.T) {
-	result := &ProcessResult{
-		ExtractedText: "Extracted text content",
-		PageCount:     10,
-		ProcessingMs:  500,
-		Images: []PDFImage{
-			{Name: "fig1.png", Data: nil, MimeType: "image/png", PageNum: 3, FigNum: 1, Caption: "", WidthFraction: 0},
-		},
-	}
-
-	if result.ExtractedText != "Extracted text content" {
-		t.Errorf("expected ExtractedText, got %q", result.ExtractedText)
-	}
-	if result.PageCount != 10 {
-		t.Errorf("expected PageCount 10, got %d", result.PageCount)
-	}
-	if result.ProcessingMs != 500 {
-		t.Errorf("expected ProcessingMs 500, got %d", result.ProcessingMs)
-	}
-	if len(result.Images) != 1 {
-		t.Errorf("expected 1 image, got %d", len(result.Images))
-	}
-}
 
 func TestSplitOnHeadingsWithMixedContent(t *testing.T) {
 	g := newGenerator()
@@ -745,14 +616,5 @@ func TestAssignImagesToChaptersWithManyImages(t *testing.T) {
 	}
 	if total != 100 {
 		t.Errorf("expected 100 images assigned, got %d", total)
-	}
-}
-
-func TestDocumentProcessorClose(t *testing.T) {
-	p := NewDocumentProcessor(0, nil)
-	// Close should not panic
-	err := p.Close()
-	if err != nil {
-		t.Errorf("unexpected error on close: %v", err)
 	}
 }

@@ -3,7 +3,6 @@ package model
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/draw"
@@ -15,77 +14,107 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"epublic8/internal/errors"
 )
 
-// visionObs is one text observation from vision_ocr JSON output.
-// Coordinates follow Vision convention: origin bottom-left, Y=0 is bottom of
-// image, Y=1 is top. So the box spans [Y, Y+H] in Vision coords.
-type visionObs struct {
-	T string  `json:"t"`
-	X float64 `json:"x"`
-	Y float64 `json:"y"` // bottom edge of box (Vision: 0=bottom of image)
-	W float64 `json:"w"`
-	H float64 `json:"h"`
+// ocrObs coordinates are normalised with the origin at the bottom-left.
+type ocrObs struct {
+	T string
+	X float64
+	Y float64
+	W float64
+	H float64
 }
 
-// top returns the Vision-coord top of the observation (higher Y = higher in image).
-func (o visionObs) top() float64 { return o.Y + o.H }
+func (o ocrObs) top() float64 { return o.Y + o.H }
 
-type visionPageResult struct {
-	Text string      `json:"text"`
-	Obs  []visionObs `json:"obs"`
+type ocrPageResult struct {
+	Text string
+	Obs  []ocrObs
 }
 
-// runVisionOCR runs the compiled vision_ocr binary on imgPath and returns the
-// structured result. Returns zero value (empty text, nil obs) on any failure.
-func runVisionOCR(ctx context.Context, imgPath, tesseractLang string) visionPageResult {
-	visionOCROnce.Do(initVisionOCR)
-	if visionOCRBin == "" {
-		return visionPageResult{Text: "", Obs: nil}
-	}
-	lang := "en-US"
-	first := strings.SplitN(tesseractLang, "+", 2)[0]
-	if mapped, ok := tesseractLangToVision[first]; ok {
-		lang = mapped
-	}
-	out, err := exec.CommandContext(ctx, visionOCRBin, "--image", imgPath, "--language", lang).Output()
+type tsvLineKey struct{ block, par, line int }
+
+func runOCR(ctx context.Context, imgPath, lang string) ocrPageResult {
+	cmd := exec.CommandContext(ctx, "tesseract", imgPath, "stdout", "-l", lang, "tsv")
+	cmd.Env = append(os.Environ(), "OMP_NUM_THREADS=1")
+	out, err := cmd.Output()
 	if err != nil {
-		return visionPageResult{Text: "", Obs: nil}
+		return ocrPageResult{Text: "", Obs: nil}
 	}
-	var res visionPageResult
-	if jsonErr := json.Unmarshal(out, &res); jsonErr != nil {
-		errors.LogWarn("runVisionOCR: failed to parse JSON output for %s: %v", imgPath, jsonErr)
-		return visionPageResult{Text: "", Obs: nil}
-	}
-	return res
+	return parseTesseractTSV(out)
 }
 
-// figureCapRe matches "Fig. N" or "Fig N" at the start of an observation.
+func parseTesseractTSV(out []byte) ocrPageResult {
+	var pageW, pageH float64
+	var order []tsvLineKey
+	boxes := map[tsvLineKey][4]float64{}
+	words := map[tsvLineKey][]string{}
+	for i, row := range strings.Split(string(out), "\n") {
+		if i == 0 {
+			continue
+		}
+		cols := strings.Split(strings.TrimRight(row, "\r"), "\t")
+		if len(cols) < 12 {
+			continue
+		}
+		n := make([]int, 10)
+		for j := range n {
+			n[j], _ = strconv.Atoi(cols[j])
+		}
+		level := n[0]
+		key := tsvLineKey{block: n[2], par: n[3], line: n[4]}
+		left, top, w, h := float64(n[6]), float64(n[7]), float64(n[8]), float64(n[9])
+		switch level {
+		case 1:
+			pageW, pageH = w, h
+		case 4:
+			if _, seen := boxes[key]; !seen {
+				order = append(order, key)
+			}
+			boxes[key] = [4]float64{left, top, w, h}
+		case 5:
+			if t := strings.TrimSpace(cols[11]); t != "" {
+				words[key] = append(words[key], t)
+			}
+		}
+	}
+	if pageW <= 0 || pageH <= 0 {
+		return ocrPageResult{Text: "", Obs: nil}
+	}
+	var obs []ocrObs
+	var lines []string
+	for _, key := range order {
+		ws := words[key]
+		if len(ws) == 0 {
+			continue
+		}
+		b := boxes[key]
+		text := strings.Join(ws, " ")
+		lines = append(lines, text)
+		obs = append(obs, ocrObs{
+			T: text,
+			X: b[0] / pageW,
+			Y: 1 - (b[1]+b[3])/pageH,
+			W: b[2] / pageW,
+			H: b[3] / pageH,
+		})
+	}
+	return ocrPageResult{Text: strings.Join(lines, "\n"), Obs: obs}
+}
+
 var figureCapRe = regexp.MustCompile(`(?i)^fig\.?\s*(\d+)`)
 
-// cropFigures analyses Vision observations from a single page image and returns
-// cropped PDFImages for each detected figure. Two detection strategies are used:
-//
-//  1. Gap-based: a vertical gap > minGap followed by a "Fig. N" caption.
-//  2. Side-by-side: a "Fig. N" caption with all text above it in a right column
-//     (x > rightColThreshold), meaning the figure occupies the left column.
-//
-// imgPath must be the PNG rendered by pdftoppm for this page (still on disk).
-func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
+func cropFigures(imgPath string, obs []ocrObs, pageNum int) []PDFImage {
 	if len(obs) < 2 || imgPath == "" {
 		return nil
 	}
 
-	// Sort observations top-to-bottom: highest Vision-Y first.
-	sorted := make([]visionObs, len(obs))
+	sorted := make([]ocrObs, len(obs))
 	copy(sorted, obs)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].top() > sorted[j].top()
 	})
 
-	// Load the page image for cropping.
 	f, err := os.Open(imgPath)
 	if err != nil {
 		return nil
@@ -99,16 +128,15 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 	imgH := img.Bounds().Dy()
 
 	const (
-		minGap         = 0.04  // minimum Vision-coord gap to consider a figure region
-		minHeight      = 0.05  // minimum figure height (fraction of page) to keep
-		capLineSep     = 0.020 // max gap between caption continuation lines
-		rightColThresh = 0.40  // x threshold: observations left of this are NOT right-column
+		minGap         = 0.04
+		minHeight      = 0.05
+		capLineSep     = 0.020
+		rightColThresh = 0.40
 	)
 
 	figSeen := map[int]bool{}
 	var figures []PDFImage
 
-	// appendFig encodes a crop and appends it to figures.
 	appendFig := func(figNum, topPx, bottomPx, leftPx, rightPx int, caption string) {
 		if topPx < 0 {
 			topPx = 0
@@ -144,8 +172,6 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 		figSeen[figNum] = true
 	}
 
-	// collectCaption gathers the single-line or multi-line caption starting at
-	// sorted[start]. Returns (capMinY, endIndex, captionText).
 	collectCaption := func(start int) (float64, int, string) {
 		capMinY := sorted[start].Y
 		j := start
@@ -169,7 +195,6 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 		return capMinY, j, caption
 	}
 
-	// ── Pass 1: Gap-based detection ───────────────────────────────────────────
 	for i := 0; i < len(sorted)-1; i++ {
 		above := sorted[i]
 		below := sorted[i+1]
@@ -187,22 +212,19 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 
 		capMinY, j, caption := collectCaption(i + 1)
 
-		figTopVision := above.Y
-		figBottomVision := capMinY
-		if figTopVision-figBottomVision < minHeight {
+		figTop := above.Y
+		figBottom := capMinY
+		if figTop-figBottom < minHeight {
 			i = j
 			continue
 		}
 
-		topPx := int((1.0 - figTopVision) * float64(imgH))
-		bottomPx := int((1.0 - figBottomVision) * float64(imgH))
+		topPx := int((1.0 - figTop) * float64(imgH))
+		bottomPx := int((1.0 - figBottom) * float64(imgH))
 		appendFig(figNum, topPx, bottomPx, 0, imgW, caption)
 		i = j
 	}
 
-	// ── Pass 2: Side-by-side detection ───────────────────────────────────────
-	// Figures placed beside text: all observations above the caption are in a
-	// right column (x > rightColThresh); the left column is the figure.
 	for ci, capObs := range sorted {
 		m := figureCapRe.FindStringSubmatch(strings.TrimSpace(capObs.T))
 		if m == nil {
@@ -213,13 +235,11 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 			continue
 		}
 
-		// Gather observations above this caption (earlier in sorted = higher up).
 		aboveSlice := sorted[:ci]
 		if len(aboveSlice) == 0 {
 			continue
 		}
 
-		// All of them must be in the right column.
 		allRight := true
 		minX := 1.0
 		maxTop := 0.0
@@ -239,16 +259,15 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 			continue
 		}
 
-		figTopVision := maxTop
-		figBottomVision := capObs.Y // include caption line in crop
-		if figTopVision-figBottomVision < minHeight {
+		figTop := maxTop
+		figBottom := capObs.Y
+		if figTop-figBottom < minHeight {
 			continue
 		}
 
-		// Right edge of figure = left edge of right-column text.
 		rightPx := int(minX * float64(imgW))
-		topPx := int((1.0 - figTopVision) * float64(imgH))
-		bottomPx := int((1.0 - figBottomVision) * float64(imgH))
+		topPx := int((1.0 - figTop) * float64(imgH))
+		bottomPx := int((1.0 - figBottom) * float64(imgH))
 
 		caption := strings.TrimSpace(capObs.T)
 		appendFig(figNum, topPx, bottomPx, 0, rightPx, caption)
@@ -257,9 +276,6 @@ func cropFigures(imgPath string, obs []visionObs, pageNum int) []PDFImage {
 	return figures
 }
 
-// cropImage returns the sub-region of src defined by rect.
-// It uses SubImage when available (all standard image types support it),
-// otherwise falls back to pixel-by-pixel copy.
 func cropImage(src image.Image, rect image.Rectangle) image.Image {
 	type subImager interface {
 		SubImage(r image.Rectangle) image.Image

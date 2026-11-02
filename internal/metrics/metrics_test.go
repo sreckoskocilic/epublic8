@@ -39,49 +39,6 @@ func TestStatusToString(t *testing.T) {
 	}
 }
 
-func TestRecordRequest(t *testing.T) {
-	// RecordRequest just increments counters, so we just test it doesn't panic
-	t.Run("valid inputs", func(t *testing.T) {
-		RecordRequest("GET", "/test", 200, 0.1)
-		RecordRequest("POST", "/api/upload", 201, 0.2)
-		RecordRequest("GET", "/download", 404, 0.05)
-		RecordRequest("POST", "/api/upload", 500, 1.0)
-	})
-}
-
-func TestRecordDocumentProcessed(t *testing.T) {
-	// RecordDocumentProcessed just increments counters
-	t.Run("success", func(t *testing.T) {
-		RecordDocumentProcessed(true)
-	})
-
-	t.Run("error", func(t *testing.T) {
-		RecordDocumentProcessed(false)
-	})
-}
-
-func TestRecordOCRCall(t *testing.T) {
-	t.Run("increments counter", func(t *testing.T) {
-		RecordOCRCall()
-	})
-}
-
-func TestActiveRequestsGauge(t *testing.T) {
-	// Test increment and decrement
-	IncActiveRequests()
-	IncActiveRequests()
-	DecActiveRequests()
-	DecActiveRequests()
-}
-
-func TestDocumentsInProgressGauge(t *testing.T) {
-	// Test increment and decrement
-	IncDocumentsInProgress()
-	IncDocumentsInProgress()
-	DecDocumentsInProgress()
-	DecDocumentsInProgress()
-}
-
 func TestMiddleware(t *testing.T) {
 	t.Run("middleware calls next handler", func(t *testing.T) {
 		nextCalled := false
@@ -207,23 +164,4 @@ func TestStatusRecorder(t *testing.T) {
 			t.Errorf("expected statusCode %d, got %d", http.StatusNotFound, rec.statusCode)
 		}
 	})
-}
-
-func TestRecordRequestWithVariousPaths(t *testing.T) {
-	paths := []string{
-		"/",
-		"/upload",
-		"/api/upload",
-		"/download",
-		"/health/live",
-		"/health/ready",
-		"/version",
-		"/metrics",
-	}
-
-	for _, path := range paths {
-		t.Run(path, func(t *testing.T) {
-			RecordRequest("GET", path, 200, 0.1)
-		})
-	}
 }

@@ -6,15 +6,9 @@ import (
 	"strings"
 )
 
-// smallFontRatio is the fraction of median bounding-box height below which
-// an observation is considered caption/metadata rather than body text.
 const smallFontRatio = 0.75
 
-// filterSmallFontText removes text lines whose bounding-box height is
-// significantly smaller than the page median. Vision OCR produces a 1:1
-// mapping between obs entries and text lines (joined by \n), so we can
-// directly correlate height with lines.
-func filterSmallFontText(text string, obs []visionObs) string {
+func filterSmallFontText(text string, obs []ocrObs) string {
 	if len(obs) < 5 {
 		return text
 	}
@@ -48,8 +42,6 @@ var (
 	yearLineRe       = regexp.MustCompile(`^\d{3,4}\b`)
 )
 
-// stripLifelineNotes removes LIFELINE timeline sidebar blocks.
-// Requires at least 2 year-prefixed lines following the header.
 func stripLifelineNotes(page string) string {
 	lines := strings.Split(page, "\n")
 	remove := make([]bool, len(lines))

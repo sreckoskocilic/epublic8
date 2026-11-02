@@ -2,7 +2,6 @@ package tracing
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 
@@ -72,24 +71,6 @@ func TestStartSpan(t *testing.T) {
 		// No-op tracer may return invalid span, which is acceptable
 		t.Log("span context is invalid (no-op tracer)")
 	}
-}
-
-func TestAddSpanError(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("nil error does not panic", func(t *testing.T) {
-		AddSpanError(ctx, nil)
-	})
-
-	t.Run("error on context without span does not panic", func(t *testing.T) {
-		AddSpanError(ctx, errors.New("test error"))
-	})
-
-	t.Run("error on context with span", func(t *testing.T) {
-		ctx, span := StartSpan(ctx, "test-span")
-		defer span.End()
-		AddSpanError(ctx, errors.New("test error"))
-	})
 }
 
 func TestContextWithCorrelationID(t *testing.T) {

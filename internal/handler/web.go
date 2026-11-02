@@ -39,44 +39,39 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Build info variables set at build time via -ldflags.
 var (
 	Version   = "dev"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 )
 
-const processTimeout = 10 * time.Minute
+const ProcessTimeout = 10 * time.Minute
 
 var reHyphenBreak = regexp.MustCompile(`([a-z\x{00e0}-\x{024f}])-\n([a-z\x{00e0}-\x{024f}])`)
 
-// uploadBurst is the per-IP burst size for upload rate limiting (10 per minute).
 const uploadBurst = 10
 
 type WebHandler struct {
-	documentHandler *DocumentHandler
-	epubGenerator   *model.EPUBGenerator
-	uploadDir       string
-	persistentDir   bool
-	templates       *template.Template
-	securityCfg     config.SecurityConfig
-	metricsCfg      config.MetricsConfig
-	uploadLimiters  sync.Map              // map[string]*rate.Limiter, keyed by remote IP
-	limiterStopCh   chan struct{}          // closed by Close() to stop the pruning goroutine
-	closeOnce       sync.Once             // ensures Close() is idempotent
-	authHandler     http.Handler          // pre-built auth-wrapped handler; nil if no auth configured
-	profileStore    *model.ProfileStore   // nil when profiles disabled (ephemeral output dir)
+	processor      *model.DocumentProcessor
+	epubGenerator  *model.EPUBGenerator
+	uploadDir      string
+	persistentDir  bool
+	templates      *template.Template
+	securityCfg    config.SecurityConfig
+	metricsCfg     config.MetricsConfig
+	uploadLimiters sync.Map
+	limiterStopCh  chan struct{}
+	closeOnce      sync.Once
+	authHandler    http.Handler
+	profileStore   *model.ProfileStore
 }
 
 //go:embed templates
 var templatesFS embed.FS
 
-// loadTemplates loads HTML templates from the embedded filesystem.
 func loadTemplates() (*template.Template, error) {
 	tmpl := template.New("upload")
 
-	// Read and parse the upload template
-	// When embedding a directory with //go:embed templates, files are accessed directly
 	uploadTmpl, err := templatesFS.ReadFile("templates/upload.html")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read upload template: %w", err)
@@ -90,7 +85,7 @@ func loadTemplates() (*template.Template, error) {
 	return tmpl, nil
 }
 
-func NewWebHandler(docHandler *DocumentHandler, outputDir string, securityCfg config.SecurityConfig, metricsCfg config.MetricsConfig, chapterWords int) (*WebHandler, error) {
+func NewWebHandler(processor *model.DocumentProcessor, outputDir string, securityCfg config.SecurityConfig, metricsCfg config.MetricsConfig, chapterWords int) (*WebHandler, error) {
 	persistent := outputDir != ""
 	if !persistent {
 		var err error
@@ -121,18 +116,18 @@ func NewWebHandler(docHandler *DocumentHandler, outputDir string, securityCfg co
 	}
 
 	h := &WebHandler{
-		documentHandler: docHandler,
-		epubGenerator:   epubGen,
-		uploadDir:       outputDir,
-		templates:       tmpl,
-		persistentDir:   persistent,
-		securityCfg:     securityCfg,
-		metricsCfg:      metricsCfg,
-		uploadLimiters:  sync.Map{},
-		limiterStopCh:   make(chan struct{}),
-		closeOnce:       sync.Once{},
-		authHandler:     nil,
-		profileStore:    profileStore,
+		processor:      processor,
+		epubGenerator:  epubGen,
+		uploadDir:      outputDir,
+		templates:      tmpl,
+		persistentDir:  persistent,
+		securityCfg:    securityCfg,
+		metricsCfg:     metricsCfg,
+		uploadLimiters: sync.Map{},
+		limiterStopCh:  make(chan struct{}),
+		closeOnce:      sync.Once{},
+		authHandler:    nil,
+		profileStore:   profileStore,
 	}
 	if securityCfg.BasicAuth != "" {
 		h.authHandler = middleware.BasicAuth(&h.securityCfg, http.HandlerFunc(h.servePath))
@@ -141,8 +136,6 @@ func NewWebHandler(docHandler *DocumentHandler, outputDir string, securityCfg co
 	return h, nil
 }
 
-// pruneLimiters periodically removes idle per-IP rate limiters to prevent
-// unbounded memory growth on servers that receive requests from many IPs.
 func (h *WebHandler) pruneLimiters() {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
@@ -152,7 +145,7 @@ func (h *WebHandler) pruneLimiters() {
 			return
 		case <-ticker.C:
 			h.uploadLimiters.Range(func(k, v any) bool {
-				// Bucket is full → no uploads from this IP in a while → prune.
+				// A full bucket means no uploads from this IP for a while.
 				if v.(*rate.Limiter).Tokens() >= uploadBurst {
 					h.uploadLimiters.Delete(k)
 				}
@@ -162,7 +155,6 @@ func (h *WebHandler) pruneLimiters() {
 	}
 }
 
-// protectedPaths are endpoints that require authentication when configured.
 var protectedPaths = map[string]bool{
 	"/api/upload":  true,
 	"/api/analyze": true,
@@ -173,7 +165,7 @@ func (h *WebHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(h.securityCfg.AllowedHosts) > 0 {
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {
-			host = r.Host // no port component
+			host = r.Host
 		}
 		allowed := false
 		for _, ah := range h.securityCfg.AllowedHosts {
@@ -191,20 +183,15 @@ func (h *WebHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	isProtected := protectedPaths[path]
 
-	// Apply auth middleware if this is a protected endpoint
 	if isProtected && h.authHandler != nil {
 		h.authHandler.ServeHTTP(w, r)
 		return
 	}
 
-	// No auth needed - serve directly
 	h.servePath(w, r)
 }
 
-// servePath handles routing to the appropriate handler based on URL path.
-// This is separated from ServeHTTP to allow auth middleware to wrap it.
 func (h *WebHandler) servePath(w http.ResponseWriter, r *http.Request) {
-	// Handle metrics endpoint separately - no auth required, uses promhttp
 	if h.metricsCfg.Enabled && r.URL.Path == h.metricsCfg.Path {
 		promhttp.Handler().ServeHTTP(w, r)
 		return
@@ -230,7 +217,6 @@ func (h *WebHandler) servePath(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleLiveness returns a simple OK response indicating the service is running.
 func (h *WebHandler) handleLiveness(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
@@ -238,11 +224,9 @@ func (h *WebHandler) handleLiveness(w http.ResponseWriter, _ *http.Request) {
 	w.Write([]byte("OK"))
 }
 
-// handleReadiness checks if the service is ready to accept requests.
 func (h *WebHandler) handleReadiness(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// Check if upload directory is accessible
 	if err := h.checkUploadDir(); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		//nolint:errcheck // JSON response, ignore write error
@@ -260,9 +244,7 @@ func (h *WebHandler) handleReadiness(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// checkUploadDir verifies the upload directory is accessible for writes.
 func (h *WebHandler) checkUploadDir() error {
-	// Try to create a temp file to verify write access
 	testFile, err := os.CreateTemp(h.uploadDir, "healthcheck_*")
 	if err != nil {
 		return fmt.Errorf("upload dir not writable: %v", err)
@@ -275,7 +257,6 @@ func (h *WebHandler) checkUploadDir() error {
 	return nil
 }
 
-// handleVersion returns build information.
 func (h *WebHandler) handleVersion(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -295,13 +276,10 @@ func (h *WebHandler) serveUploadPage(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	if err := h.templates.Execute(w, nil); err != nil {
 		errors.LogWarn("template execute error: %v", err)
-		// Don't return error to client - template errors are rare and the page
-		// may have partially rendered. Just log and continue.
 	}
 }
 
 func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
-	// Start tracing span for the upload request
 	ctx, span := tracing.StartSpan(r.Context(), "handleUpload",
 		trace.WithAttributes(
 			attribute.String("http.method", r.Method),
@@ -315,13 +293,6 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Per-IP rate limit: uploadBurst uploads per minute.
-	// Prefer X-Forwarded-For/X-Real-IP so limits key on the real client IP
-	// rather than the K8s LoadBalancer proxy IP.
-	// IMPORTANT: this assumes the service is deployed behind a trusted proxy
-	// (e.g. K8s Ingress / cloud LB) that strips or overwrites these headers
-	// before forwarding. Exposing the service directly to untrusted traffic
-	// would allow clients to spoof X-Forwarded-For and bypass rate limiting.
 	ip := clientIP(r)
 	limiterVal, ok := h.uploadLimiters.Load(ip)
 	if !ok {
@@ -332,7 +303,7 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<30) // 1 GB limit
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<30)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -344,26 +315,35 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	reqID, _ := randomHex(4) // correlation ID for log correlation; ignore error, empty string is fine
+	reqID, _ := randomHex(4) // empty ID on error is fine
 
-	// Add correlation ID to tracing context
 	ctx = tracing.ContextWithCorrelationID(ctx, reqID)
 
 	jsonStr := func(s string) string {
 		b, _ := json.Marshal(s)
 		return string(b)
 	}
-	// sseMu serializes writes to w: OCR goroutines call logf concurrently and
-	// http.ResponseWriter is not goroutine-safe.
+	// OCR goroutines may still log after the handler returns; w must not be touched then.
 	var sseMu sync.Mutex
-	sendEvent := func(typ, payload string) {
-		// Escape newlines/carriage-returns so SSE frame boundaries (\n\n) are never broken.
-		payload = strings.ReplaceAll(payload, "\r", " ")
-		payload = strings.ReplaceAll(payload, "\n", " ")
+	sseClosed := false
+	defer func() {
+		sseMu.Lock()
+		sseClosed = true
+		sseMu.Unlock()
+	}()
+	writeFrame := func(frame string) {
 		sseMu.Lock()
 		defer sseMu.Unlock()
-		fmt.Fprintf(w, "data: {\"type\":%s,\"message\":%s}\n\n", jsonStr(typ), jsonStr(payload))
+		if sseClosed {
+			return
+		}
+		fmt.Fprint(w, frame)
 		flusher.Flush()
+	}
+	sendEvent := func(typ, payload string) {
+		payload = strings.ReplaceAll(payload, "\r", " ")
+		payload = strings.ReplaceAll(payload, "\n", " ")
+		writeFrame(fmt.Sprintf("data: {\"type\":%s,\"message\":%s}\n\n", jsonStr(typ), jsonStr(payload)))
 	}
 
 	file, header, err := r.FormFile("file")
@@ -373,15 +353,12 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// Stream upload to disk to avoid holding two copies in memory.
 	tmpFile, err := os.CreateTemp("", "upload_*")
 	if err != nil {
 		sendEvent("error", "failed to create temporary file")
 		return
 	}
 	uploadPath := tmpFile.Name()
-	// Safety net: clean up the temp file if we return before the goroutine
-	// takes ownership. Set goroutineTookOwnership=true to cancel the defer.
 	goroutineTookOwnership := false
 	defer func() {
 		if !goroutineTookOwnership {
@@ -401,23 +378,18 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		fileSizeKB = float64(fi.Size()) / 1024
 	}
 
-	mimeType := header.Header.Get("Content-Type")
-	if mimeType == "" {
-		ext := strings.ToLower(filepath.Ext(header.Filename))
-		mimeType = map[string]string{
-			".pdf":  "application/pdf",
-			".txt":  "text/plain",
-			".md":   "text/markdown",
-			".html": "text/html",
-		}[ext]
-	}
+	mimeType := map[string]string{
+		".pdf":  "application/pdf",
+		".txt":  "text/plain",
+		".md":   "text/markdown",
+		".html": "text/html",
+	}[strings.ToLower(filepath.Ext(header.Filename))]
 	if mimeType == "" {
 		sendEvent("error", fmt.Sprintf("unsupported file type %q — accepted: .pdf, .txt, .md, .html", filepath.Ext(header.Filename)))
 		return
 	}
 
-	// Process with a timeout.
-	ctx, cancel := context.WithTimeout(ctx, processTimeout)
+	ctx, cancel := context.WithTimeout(ctx, ProcessTimeout)
 	defer cancel()
 
 	logf := func(format string, args ...any) {
@@ -425,7 +397,7 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[upload %s] %s", reqID, msg)
 		select {
 		case <-ctx.Done():
-			return // connection closed or timed out, stop writing to response
+			return
 		default:
 			sendEvent("log", msg)
 		}
@@ -486,7 +458,7 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 				resCh <- procResult{nil, fmt.Errorf("internal error: %v", r)}
 			}
 		}()
-		doc, err := h.documentHandler.Processor.ProcessDocumentFromPath(ctx, uploadPath, mimeType, opts, logf)
+		doc, err := h.processor.ProcessDocumentFromPath(ctx, uploadPath, mimeType, opts, logf)
 		resCh <- procResult{doc, err}
 	}()
 
@@ -494,7 +466,7 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-ctx.Done():
 		metrics.RecordDocumentProcessed(false)
-		sendEvent("error", fmt.Sprintf("conversion timed out after %s", processTimeout))
+		sendEvent("error", fmt.Sprintf("conversion timed out after %s", ProcessTimeout))
 		return
 	case res := <-resCh:
 		if res.err != nil {
@@ -576,18 +548,14 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	metrics.RecordDocumentProcessed(true)
 
-	// Auto-save profile when cluster-based filtering was used.
 	if fp := r.FormValue("fingerprint"); fp != "" && h.profileStore != nil && len(includeClusters) > 0 {
 		profile := model.Profile{
 			Fingerprint: fp,
-			Title:       r.FormValue("profile_title"),
+			Title:       filename,
 			Clusters:    clusterDefs,
 			SelectedIDs: includeClusters,
 			CreatedAt:   time.Now(),
 			LastUsedAt:  time.Now(),
-		}
-		if profile.Title == "" {
-			profile.Title = filename
 		}
 		if err := h.profileStore.Save(profile); err != nil {
 			logf("Profile save failed: %v", err)
@@ -596,10 +564,7 @@ func (h *WebHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sseMu.Lock()
-	fmt.Fprintf(w, "data: %s\n\n", doneJSON)
-	flusher.Flush()
-	sseMu.Unlock()
+	writeFrame(fmt.Sprintf("data: %s\n\n", doneJSON))
 }
 
 var tempPathRe = regexp.MustCompile(`(?:/tmp|/var/folders)/\S+`)
@@ -608,14 +573,9 @@ func sanitizeErrorMessage(msg string) string {
 	return tempPathRe.ReplaceAllString(msg, "<redacted>")
 }
 
-// clientIP extracts the real client IP, preferring proxy headers.
-// IMPORTANT: this assumes the service is deployed behind a trusted proxy
-// (e.g. K8s Ingress / cloud LB) that strips or overwrites these headers
-// before forwarding. Exposing the service directly to untrusted traffic
-// would allow clients to spoof X-Forwarded-For and bypass rate limiting.
+// Assumes a trusted proxy that overwrites X-Forwarded-For; otherwise it can be spoofed.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// X-Forwarded-For may be "client, proxy1, proxy2" — use the first entry.
 		if idx := strings.IndexByte(xff, ','); idx != -1 {
 			return strings.TrimSpace(xff[:idx])
 		}
@@ -631,9 +591,6 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
-// sanitizeFilename strips directory components from name and replaces any
-// character that is not alphanumeric, a hyphen, or a dot with an underscore.
-// This prevents path traversal when the result is used in filepath.Join.
 func sanitizeFilename(name string) string {
 	name = filepath.Base(name)
 	var b strings.Builder
@@ -665,7 +622,6 @@ func (h *WebHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate and sanitize the filename
 	validatedPath, err := h.validateDownloadPath(filename)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -691,32 +647,24 @@ func (h *WebHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
 }
 
-// validateDownloadPath performs path traversal protection.
-// It returns the validated absolute path or an error if the path is invalid.
 func (h *WebHandler) validateDownloadPath(filename string) (string, error) {
-	// Reject obvious traversal attempts before any further processing.
 	if strings.Contains(filename, "..") || filepath.IsAbs(filename) {
 		return "", fmt.Errorf("invalid file")
 	}
 
-	// Strip directory components; only the base name is used.
 	safeName := filepath.Base(filename)
 
-	// Only .epub files are served (case-insensitive).
 	if !strings.EqualFold(filepath.Ext(safeName), ".epub") {
 		return "", fmt.Errorf("invalid file")
 	}
 
-	// Build and clean the full path, then verify it stays within uploadDir.
 	cleanPath := filepath.Clean(filepath.Join(h.uploadDir, safeName))
 	cleanBase := filepath.Clean(h.uploadDir)
 	if !strings.HasPrefix(cleanPath+string(filepath.Separator), cleanBase+string(filepath.Separator)) {
 		return "", fmt.Errorf("invalid file")
 	}
 
-	// Resolve symlinks so a symlink pointing outside uploadDir can't be served.
-	// Both the file path and the base dir must be resolved for the comparison to
-	// be meaningful (e.g., /tmp is a symlink to /private/tmp on macOS).
+	// Resolve both sides: /tmp is a symlink to /private/tmp on macOS.
 	resolvedBase, err := filepath.EvalSymlinks(cleanBase)
 	if err != nil {
 		resolvedBase = cleanBase
@@ -736,8 +684,7 @@ func (h *WebHandler) validateDownloadPath(filename string) (string, error) {
 	return resolvedPath, nil
 }
 
-// epubZip wraps zip.Writer and propagates the first write error so callers
-// only need to check once at the end via zw.Close().
+// epubZip keeps the first write error and returns it from Close.
 type epubZip struct {
 	zw  *zip.Writer
 	err error
@@ -812,13 +759,11 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 
 	chapters := epubResult.Chapters
 
-	// Collect all images across all chapters for the OPF manifest.
 	var allImages []model.PDFImage
 	for _, ch := range chapters {
 		allImages = append(allImages, ch.Images...)
 	}
 
-	// Build manifest items, spine itemrefs, and NCX navPoints for each chapter.
 	var manifest, spine, navMap strings.Builder
 	manifest.WriteString("    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n")
 	for i, ch := range chapters {
@@ -830,14 +775,12 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 			"    <navPoint id=\"navpoint-%d\" playOrder=\"%d\">\n      <navLabel><text>%s</text></navLabel>\n      <content src=\"%s\"/>\n    </navPoint>\n",
 			i+1, i+1, template.HTMLEscapeString(ch.Title), href)
 	}
-	// Add image items to manifest.
 	for _, img := range allImages {
 		fmt.Fprintf(&manifest, "    <item id=\"%s\" href=\"images/%s\" media-type=\"%s\"/>\n",
 			strings.TrimSuffix(img.Name, filepath.Ext(img.Name)), img.Name, img.MimeType)
 	}
 
-	// Format as a standards-compliant UUID (RFC 4122 §3): 8-4-4-4-12.
-	// crypto/rand failure is practically impossible; fall back to nil UUID.
+	// crypto/rand practically never fails; nil UUID is the fallback.
 	bookID := "00000000-0000-0000-0000-000000000000"
 	if h, err := randomHex(16); err == nil {
 		bookID = h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
@@ -869,14 +812,11 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 %s  </navMap>
 </ncx>`, navMap.String())
 
-	// Write image files into OEBPS/images/.
 	for _, img := range allImages {
 		z.write("OEBPS/images/"+img.Name, img.Data)
 	}
 
-	// Write each chapter as a separate XHTML document.
 	for i, ch := range chapters {
-		// Build figNum → image map for inline insertion.
 		type figEntry struct {
 			name          string
 			widthFraction float64
@@ -897,9 +837,6 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 			return ""
 		}
 
-		// Insert figure images inline: collect all insertion points first (one
-		// scan per figure), then apply in reverse position order so earlier
-		// offsets are not shifted by subsequent insertions.
 		type figInsertion struct {
 			pos   int
 			block string
@@ -910,8 +847,6 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 				`<div class="fig"><img src="images/%s"%s alt="Fig. %d"/></div>`,
 				template.HTMLEscapeString(fe.name), imgStyle(fe.widthFraction), figNum)
 
-			// Candidates in priority order: caption-start paragraph first,
-			// then any paragraph that mentions the figure number.
 			candidates := []string{
 				fmt.Sprintf("<p>Fig. %d ", figNum),
 				fmt.Sprintf("<p>Fig. %d.", figNum),
@@ -940,8 +875,6 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 				break
 			}
 		}
-		// Apply insertions in a single pass (ascending offset order) to avoid
-		// O(n²) string allocation from repeated slicing.
 		sort.Slice(insertions, func(i, j int) bool {
 			return insertions[i].pos < insertions[j].pos
 		})
@@ -956,8 +889,6 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 		spliced.WriteString(bodyHTML[prev:])
 		bodyHTML = spliced.String()
 
-		// Append any images that couldn't be placed inline (no matching caption
-		// found in text) as a fallback gallery at chapter end.
 		var fallback strings.Builder
 		for _, img := range ch.Images {
 			style := imgStyle(img.WidthFraction)
@@ -986,19 +917,10 @@ func (h *WebHandler) generateEPUBFile(epubResult *model.EPUBResult, outPath stri
 	return z.close()
 }
 
-// textToHTML converts plain text from pdftotext/OCR into XHTML paragraphs.
-// It handles:
-//   - Soft-hyphenated line breaks (­\n or -\n at line end) → joined without space
-//   - Sentence-ending lines (ending with . ? ! " ") followed by a new paragraph-start
-//     (capital/quote/„) → split into separate <p> elements
-//   - All other single newlines → space (rejoin wrapped lines)
-//   - Explicit double-newline gaps → paragraph break
 func textToHTML(text string) string {
-	// 1. Join soft-hyphenated breaks: "wor­\nld" → "world", "wor-\nld" → "world"
 	text = strings.ReplaceAll(text, "\u00ad\n", "") // soft hyphen
-	text = reHyphenBreak.ReplaceAllString(text, "$1$2") // line-break hyphen (only lowercase-lowercase)
+	text = reHyphenBreak.ReplaceAllString(text, "$1$2")
 
-	// 2. Split into lines and detect paragraph boundaries.
 	lines := strings.Split(text, "\n")
 	var paragraphs []string
 	var current strings.Builder
@@ -1018,8 +940,6 @@ func textToHTML(text string) string {
 			unicode.IsUpper(first)
 	}
 
-	// lastRune tracks the last rune appended to current for sentence-end detection.
-	// This avoids O(n²) from calling current.String() on every line.
 	var lastRune rune
 
 	flush := func() {
@@ -1033,14 +953,12 @@ func textToHTML(text string) string {
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 
-		// Blank line → always a paragraph break
 		if trimmed == "" {
 			flush()
 			continue
 		}
 
 		if current.Len() > 0 {
-			// Decide: continue current paragraph or start a new one?
 			if sentenceEnd(lastRune) && paraStart(trimmed) {
 				flush()
 			} else {
@@ -1048,15 +966,12 @@ func textToHTML(text string) string {
 			}
 		}
 		current.WriteString(trimmed)
-		// Track last rune of trimmed text for next iteration.
 		runes := []rune(trimmed)
 		lastRune = runes[len(runes)-1]
 	}
 	flush()
 
-	// For OCR output there are no blank lines between paragraphs, so the
-	// heuristic above can miss sentence boundaries that fall mid-line. Split
-	// any paragraph that accumulated too many sentences into smaller chunks.
+	// OCR text has no blank lines between paragraphs, so split overly long ones.
 	paragraphs = splitLongParagraphs(paragraphs, 4)
 
 	if len(paragraphs) == 0 {
@@ -1071,10 +986,6 @@ func textToHTML(text string) string {
 	return b.String()
 }
 
-// splitLongParagraphs splits any paragraph that contains more than maxSentences
-// sentence-ending punctuation marks into multiple paragraphs. Splitting occurs
-// at ". "/? "/! " boundaries followed by an uppercase letter, grouping every
-// maxSentences sentences into one paragraph.
 func splitLongParagraphs(paragraphs []string, maxSentences int) []string {
 	out := make([]string, 0, len(paragraphs))
 	for _, para := range paragraphs {
@@ -1083,8 +994,6 @@ func splitLongParagraphs(paragraphs []string, maxSentences int) []string {
 	return out
 }
 
-// minParaLenToSplit is the minimum byte length a paragraph must exceed before
-// sentence-boundary splitting is attempted. Short paragraphs are fine as-is.
 const minParaLenToSplit = 350
 
 func splitAtSentenceBoundaries(para string, maxSentences int) []string {
@@ -1100,10 +1009,9 @@ func splitAtSentenceBoundaries(para string, maxSentences int) []string {
 		r := runes[i]
 		if r == '.' || r == '?' || r == '!' {
 			sentences++
-			// Split after maxSentences sentences when followed by " [UpperLetter]".
 			if sentences >= maxSentences && i+2 < n && runes[i+1] == ' ' && isUpperStart(runes[i+2]) {
 				result = append(result, strings.TrimSpace(string(runes[start:i+1])))
-				start = i + 2 // skip the space
+				start = i + 2
 				sentences = 0
 			}
 		}
@@ -1117,15 +1025,14 @@ func splitAtSentenceBoundaries(para string, maxSentences int) []string {
 	return result
 }
 
-// isUpperStart returns true for characters that can open a new sentence after
-// a paragraph split: uppercase ASCII/Latin-extended/Cyrillic letters, quotes,
-// and dash characters.
 func isUpperStart(r rune) bool {
 	return (r >= 'A' && r <= 'Z') ||
 		(r >= 'А' && r <= 'Я') || // Cyrillic uppercase
 		unicode.IsUpper(r) ||
 		r == '"' || r == '„' || r == '—' || r == '-'
 }
+
+func (h *WebHandler) OutputDir() string { return h.uploadDir }
 
 func (h *WebHandler) Close() error {
 	h.closeOnce.Do(func() {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"epublic8/internal/config"
+	"epublic8/internal/model"
 )
 
 func TestTextToHTMLBlankLineParagraphBreak(t *testing.T) {
@@ -183,7 +184,7 @@ func TestRandomHexIsHex(t *testing.T) {
 func newTestWebHandler(t *testing.T) *WebHandler {
 	t.Helper()
 	dir := t.TempDir()
-	h, err := NewWebHandler(NewDocumentHandler(2, nil), dir, config.SecurityConfig{}, config.MetricsConfig{}, 0)
+	h, err := NewWebHandler(model.NewDocumentProcessor(2, nil), dir, config.SecurityConfig{}, config.MetricsConfig{}, 0)
 	if err != nil {
 		t.Fatalf("NewWebHandler: %v", err)
 	}

@@ -1,6 +1,3 @@
-// Package metrics provides Prometheus metrics for the epublic8 service.
-// It tracks HTTP request duration, request counts by status, documents processed,
-// and OCR usage.
 package metrics
 
 import (
@@ -12,7 +9,6 @@ import (
 )
 
 var (
-	// HTTPRequestsTotal is a counter for total HTTP requests by method, path, and status.
 	HTTPRequestsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name:        "http_requests_total",
@@ -24,7 +20,6 @@ var (
 		[]string{"method", "path", "status"},
 	)
 
-	// HTTPRequestDuration is a histogram for HTTP request duration in seconds.
 	HTTPRequestDuration = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:                            "http_request_duration_seconds",
@@ -44,7 +39,6 @@ var (
 		[]string{"method", "path"},
 	)
 
-	// DocumentsProcessedTotal is a counter for total documents processed.
 	DocumentsProcessedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name:        "documents_processed_total",
@@ -53,10 +47,9 @@ var (
 			Subsystem:   "",
 			ConstLabels: nil,
 		},
-		[]string{"status"}, // "success" or "error"
+		[]string{"status"},
 	)
 
-	// OCRCallsTotal is a counter for total OCR API calls.
 	OCRCallsTotal = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name:        "ocr_calls_total",
@@ -67,7 +60,6 @@ var (
 		},
 	)
 
-	// ActiveRequests is a gauge for currently active requests.
 	ActiveRequests = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name:        "http_active_requests",
@@ -78,7 +70,6 @@ var (
 		},
 	)
 
-	// DocumentsInProgress is a gauge for documents currently being processed.
 	DocumentsInProgress = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name:        "documents_in_progress",
@@ -89,7 +80,6 @@ var (
 		},
 	)
 
-	// OCRProcessingDuration is a histogram for OCR processing time in seconds.
 	OCRProcessingDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:                            "ocr_processing_duration_seconds",
@@ -109,14 +99,11 @@ var (
 	)
 )
 
-// RecordRequest increments the request counter and records duration.
-// Call this at the end of request handling.
 func RecordRequest(method, path string, status int, duration float64) {
 	HTTPRequestsTotal.WithLabelValues(method, path, statusToString(status)).Inc()
 	HTTPRequestDuration.WithLabelValues(method, path).Observe(duration)
 }
 
-// RecordDocumentProcessed increments the document processed counter.
 func RecordDocumentProcessed(success bool) {
 	status := "success"
 	if !success {
@@ -125,39 +112,31 @@ func RecordDocumentProcessed(success bool) {
 	DocumentsProcessedTotal.WithLabelValues(status).Inc()
 }
 
-// RecordOCRCall increments the OCR call counter.
 func RecordOCRCall() {
 	OCRCallsTotal.Inc()
 }
 
-// RecordOCRProcessing records OCR processing duration in seconds.
 func RecordOCRProcessing(duration float64) {
 	OCRProcessingDuration.Observe(duration)
 }
 
-// IncActiveRequests increments the active requests gauge.
 func IncActiveRequests() {
 	ActiveRequests.Inc()
 }
 
-// DecActiveRequests decrements the active requests gauge.
 func DecActiveRequests() {
 	ActiveRequests.Dec()
 }
 
-// IncDocumentsInProgress increments the documents in progress gauge.
 func IncDocumentsInProgress() {
 	DocumentsInProgress.Inc()
 }
 
-// DecDocumentsInProgress decrements the documents in progress gauge.
 func DecDocumentsInProgress() {
 	DocumentsInProgress.Dec()
 }
 
-// statusToString converts HTTP status code to string for labels.
 func statusToString(status int) string {
-	// Group status codes into categories for better cardinality
 	switch {
 	case status >= 200 && status < 300:
 		return "2xx"
@@ -172,14 +151,11 @@ func statusToString(status int) string {
 	}
 }
 
-// Middleware returns an HTTP middleware that records metrics for each request.
-// The metricsPath parameter specifies the URL path to skip (to avoid infinite recursion).
 func Middleware(metricsPath string, next http.Handler) http.Handler {
 	if metricsPath == "" {
 		metricsPath = "/metrics"
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip metrics endpoint to avoid infinite recursion
 		if r.URL.Path == metricsPath {
 			next.ServeHTTP(w, r)
 			return
@@ -190,32 +166,27 @@ func Middleware(metricsPath string, next http.Handler) http.Handler {
 		IncActiveRequests()
 		defer DecActiveRequests()
 
-		// Use a response writer wrapper to capture status code
 		wrapped := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
 
 		next.ServeHTTP(wrapped, r)
 
 		duration := time.Since(start).Seconds()
 
-		// Record metrics
 		RecordRequest(r.Method, r.URL.Path, wrapped.statusCode, duration)
 	})
 }
 
-// statusRecorder wraps http.ResponseWriter to capture the status code.
 type statusRecorder struct {
 	http.ResponseWriter
 	statusCode int
 }
 
-// WriteHeader captures the status code.
 func (r *statusRecorder) WriteHeader(code int) {
 	r.statusCode = code
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// Flush delegates to the underlying ResponseWriter if it supports http.Flusher.
-// This is required for SSE streaming to work through the metrics middleware.
+// Required for SSE streaming to pass through this middleware.
 func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()

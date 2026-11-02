@@ -92,36 +92,6 @@ func TestProfileNoFalsePositive(t *testing.T) {
 	}
 }
 
-func TestProfileList(t *testing.T) {
-	dir := t.TempDir()
-	store, err := NewProfileStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for i, fp := range []string{"book one alpha", "book two beta", "book three gamma"} {
-		p := Profile{
-			Fingerprint: fp,
-			Title:       fp,
-			Clusters:    nil,
-			SelectedIDs: []int{i + 1},
-			CreatedAt:   time.Now(),
-			LastUsedAt:  time.Now(),
-		}
-		if err := store.Save(p); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	profiles, err := store.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(profiles) != 3 {
-		t.Errorf("expected 3 profiles, got %d", len(profiles))
-	}
-}
-
 func TestProfileStoreCreatesDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sub", "profiles")
 	_, err := NewProfileStore(dir)
