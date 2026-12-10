@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"epublic8/internal/errors"
 	"epublic8/internal/metrics"
@@ -38,7 +39,21 @@ func LogToolAvailability(logf func(string, ...any)) {
 }
 
 // Footnote marker forms: "1" (pdftotext), "8Cf." and "14 Of" (Tesseract).
-var footnoteMarkerRe = regexp.MustCompile(`^\d{1,3}(\s*$|\s*[A-Z])`)
+var footnoteMarkerRe = regexp.MustCompile(`^(\d{1,3})(?:\s*$|\s*[A-Z])`)
+
+var footnoteReferenceRe = regexp.MustCompile(`\p{L}[.,;:!?"”'’)]?(\d{1,3})(?:\D|$)`)
+
+// Chapter headings look like footnote markers; only a number cited in the text above is a footnote.
+func hasFootnoteReference(body []string, number string) bool {
+	for _, line := range body {
+		for _, m := range footnoteReferenceRe.FindAllStringSubmatch(line, -1) {
+			if m[1] == number {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 type ProcessOptions struct {
 	SmartOCR        bool
@@ -1014,7 +1029,8 @@ func (p *DocumentProcessor) processPageFootnotes(text string) string {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && footnoteMarkerRe.MatchString(trimmed) {
+		m := footnoteMarkerRe.FindStringSubmatch(trimmed)
+		if m != nil && hasFootnoteReference(lines[:i], m[1]) {
 			return strings.Join(lines[:i], "\n")
 		}
 	}
@@ -1087,9 +1103,10 @@ func assignImagesToChapters(chapters []EPUBChapter, images []PDFImage, totalPage
 var numberedLineRe = regexp.MustCompile(`^(\D{0,20}?)(\d{1,3}|[IVXLCDM]{1,8})(\D{0,20})$`)
 
 // Page and chapter numbers often share a shape, so runs hitting most pages are dropped.
-func detectNumberedHeadings(lines []string, pageCount int) (headings, pageNumbers map[int]bool) {
-	type hit struct{ line, n int }
-	byShape := map[string][]hit{}
+type numberedHit struct{ line, n int }
+
+func detectNumberedHeadings(lines []string, pageCount int) (headings, noise map[int]bool) {
+	byShape := map[string][]numberedHit{}
 	for i, line := range lines {
 		m := numberedLineRe.FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
@@ -1100,15 +1117,17 @@ func detectNumberedHeadings(lines []string, pageCount int) (headings, pageNumber
 			continue
 		}
 		shape := strings.ToLower(m[1]) + "#" + strings.ToLower(m[3])
-		byShape[shape] = append(byShape[shape], hit{line: i, n: n})
+		byShape[shape] = append(byShape[shape], numberedHit{line: i, n: n})
 	}
 	const minChapters = 3
 	var best []int
-	pageNumbers = map[int]bool{}
-	for _, hits := range byShape {
+	noise = map[int]bool{}
+	for shape, hits := range byShape {
+		hits = dropContentsListings(hits, lines, noise)
+		byShape[shape] = hits
 		for len(hits) >= minChapters {
 			var run []int
-			var rest []hit
+			var rest []numberedHit
 			for _, h := range hits {
 				if h.n == len(run)+1 {
 					run = append(run, h.line)
@@ -1118,7 +1137,7 @@ func detectNumberedHeadings(lines []string, pageCount int) (headings, pageNumber
 			}
 			if 2*len(run) > pageCount && pageCount > 2*minChapters {
 				for _, l := range run {
-					pageNumbers[l] = true
+					noise[l] = true
 				}
 				hits = rest
 				continue
@@ -1133,7 +1152,104 @@ func detectNumberedHeadings(lines []string, pageCount int) (headings, pageNumber
 	for _, l := range best {
 		headings[l] = true
 	}
-	return headings, pageNumbers
+	return headings, noise
+}
+
+// A contents page lists its numbers on consecutive lines; real headings have text between them.
+func dropContentsListings(hits []numberedHit, lines []string, noise map[int]bool) []numberedHit {
+	const minListing = 3
+	var kept []numberedHit
+	for i := 0; i < len(hits); {
+		end := i + 1
+		for end < len(hits) && hits[end].n == hits[end-1].n+1 && onlyBlankBetween(lines, hits[end-1].line, hits[end].line) {
+			end++
+		}
+		if end-i < minListing {
+			kept = append(kept, hits[i:end]...)
+			i = end
+			continue
+		}
+		for _, h := range hits[i:end] {
+			noise[h.line] = true
+		}
+		if title := previousNonBlank(lines, hits[i].line); title >= 0 && isListingTitle(lines[title]) {
+			noise[title] = true
+		}
+		i = end
+	}
+	return kept
+}
+
+func onlyBlankBetween(lines []string, from, to int) bool {
+	for _, l := range lines[from+1 : to] {
+		if strings.TrimSpace(l) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func previousNonBlank(lines []string, from int) int {
+	for i := from - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+func isListingTitle(line string) bool {
+	const maxTitleRunes = 40
+	t := strings.TrimSpace(line)
+	return len([]rune(t)) <= maxTitleRunes && !endsSentence(t)
+}
+
+func endsSentence(s string) bool {
+	r := []rune(s)
+	return len(r) > 0 && strings.ContainsRune(".!?…:\"”'»", r[len(r)-1])
+}
+
+func startsLowercase(s string) bool {
+	r := []rune(s)
+	return len(r) > 0 && unicode.IsLower(r[0])
+}
+
+type bookLine struct {
+	text    string
+	heading bool
+}
+
+func prepareBookLines(text string) []bookLine {
+	pageCount := strings.Count(text, "\f") + 1
+	lines := strings.Split(strings.ReplaceAll(text, "\f", "\n\f\n"), "\n")
+	numbered, noise := detectNumberedHeadings(lines, pageCount)
+
+	out := make([]bookLine, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if noise[i] {
+			continue
+		}
+		if lines[i] != "\f" {
+			out = append(out, bookLine{text: lines[i], heading: numbered[i]})
+			continue
+		}
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1].text) == "" {
+			out = out[:len(out)-1]
+		}
+		next := i + 1
+		for next < len(lines) && (noise[next] || strings.TrimSpace(lines[next]) == "") {
+			next++
+		}
+		i = next - 1
+		if len(out) == 0 || next == len(lines) {
+			continue
+		}
+		prev := strings.TrimSpace(out[len(out)-1].text)
+		if endsSentence(prev) && !startsLowercase(strings.TrimSpace(lines[next])) {
+			out = append(out, bookLine{text: "", heading: false})
+		}
+	}
+	return out
 }
 
 func parseChapterNumber(s string) int {
@@ -1178,7 +1294,12 @@ func (g *EPUBGenerator) splitIntoChapters(text string) []EPUBChapter {
 	if chapters := g.splitOnHeadings(text); len(chapters) > 1 {
 		return chapters
 	}
-	return g.splitByWordCount(strings.ReplaceAll(text, "\f", "\n"))
+	bookLines := prepareBookLines(text)
+	plain := make([]string, len(bookLines))
+	for i, bl := range bookLines {
+		plain[i] = bl.text
+	}
+	return g.splitByWordCount(strings.Join(plain, "\n"))
 }
 
 func (g *EPUBGenerator) splitOnHeadings(text string) []EPUBChapter {
@@ -1188,15 +1309,10 @@ func (g *EPUBGenerator) splitOnHeadings(text string) []EPUBChapter {
 
 	currentContent.Grow(len(text) / 4)
 
-	pageCount := strings.Count(text, "\f") + 1
-	lines := strings.Split(strings.ReplaceAll(text, "\f", "\n"), "\n")
-	numbered, pageNumbers := detectNumberedHeadings(lines, pageCount)
-	for i, line := range lines {
-		if pageNumbers[i] {
-			continue
-		}
+	for _, bl := range prepareBookLines(text) {
+		line := bl.text
 		trimmed := strings.TrimSpace(line)
-		if numbered[i] || len(trimmed) > 0 && len(trimmed) <= 80 && isHeadingCandidate(trimmed) && chapterHeadingRe.MatchString(trimmed) {
+		if bl.heading || len(trimmed) > 0 && len(trimmed) <= 80 && isHeadingCandidate(trimmed) && chapterHeadingRe.MatchString(trimmed) {
 			if strings.TrimSpace(currentContent.String()) != "" {
 				title := currentTitle
 				if title == "" {

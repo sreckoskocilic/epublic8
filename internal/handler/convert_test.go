@@ -231,6 +231,25 @@ func TestConvertTextPDF(t *testing.T) {
 	if strings.Contains(chapters[0], "Ivan") || strings.Contains(chapters[1], "Na kraju") {
 		t.Error("chapter boundaries are off")
 	}
+
+	if !strings.Contains(chapters[0], "u kući nema nikoga, pa je polako izašla") {
+		t.Errorf("sentence split by a page break was not rejoined:\n%s", chapters[0])
+	}
+	if !strings.Contains(chapters[1], "staru drvenu preslicu i zatvorio") {
+		t.Errorf("word hyphenated across a page break was not rejoined:\n%s", chapters[1])
+	}
+	last := strings.TrimSpace(chapters[2])
+	if !strings.HasSuffix(last, "tiha.") {
+		t.Errorf("book must end with its last sentence, not the PDF's table of contents: ...%q", last[max(0, len(last)-40):])
+	}
+	for i, ch := range chapters {
+		for _, line := range strings.Split(ch, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if _, err := strconv.Atoi(trimmed); err == nil && trimmed != strconv.Itoa(i+1) {
+				t.Errorf("chapter %d contains a bare number line %q", i+1, line)
+			}
+		}
+	}
 }
 
 func TestConvertScannedPDF(t *testing.T) {

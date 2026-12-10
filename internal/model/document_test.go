@@ -79,6 +79,32 @@ func TestProcessPageFootnotesStripsAtBottom(t *testing.T) {
 	}
 }
 
+func TestProcessPageFootnotesKeepsChapterStartingLowOnPage(t *testing.T) {
+	p := newProcessor()
+	var lines []string
+	for i := 0; i < 18; i++ {
+		lines = append(lines, "Body text on line.")
+	}
+	lines = append(lines, "2", "Nijedan od njih nije znao ko je napisao pesmu.")
+	got := p.processPageFootnotes(strings.Join(lines, "\n"))
+	if !strings.Contains(got, "Nijedan od njih") {
+		t.Errorf("chapter text under a low heading was deleted:\n%s", got)
+	}
+}
+
+func TestProcessPageFootnotesKeepsNumberedLineWithoutReference(t *testing.T) {
+	p := newProcessor()
+	var lines []string
+	for i := 0; i < 18; i++ {
+		lines = append(lines, "Body text on line.")
+	}
+	lines = append(lines, "14 Oni su otišli kući.", "Ostali su čekali do jutra.")
+	got := p.processPageFootnotes(strings.Join(lines, "\n"))
+	if !strings.Contains(got, "Ostali su čekali") {
+		t.Errorf("text without a footnote reference was deleted:\n%s", got)
+	}
+}
+
 func TestProcessPageFootnotesIgnoresMidPageNumbers(t *testing.T) {
 	p := newProcessor()
 
@@ -167,6 +193,62 @@ func TestDetectNumberedHeadingsInterleavedWithPageNumbers(t *testing.T) {
 	}
 	if len(pages) != 12 {
 		t.Errorf("expected 12 page-number lines, got %d", len(pages))
+	}
+}
+
+func TestSplitOnHeadingsRejoinsSentenceAcrossPageBreak(t *testing.T) {
+	g := newGenerator()
+	cases := []struct {
+		name, text, want string
+	}{
+		{"no punctuation before break", "Ona je rekla da\n\n\fnema nikoga.", "Ona je rekla da\nnema nikoga."},
+		{"comma, uppercase next", "Tu je bio,\n\n\fIvan i ona.", "Tu je bio,\nIvan i ona."},
+		{"sentence end, lowercase next", "Rekao je dr.\n\fjoš nešto.", "Rekao je dr.\njoš nešto."},
+		{"sentence end, uppercase next stays a paragraph", "Kraj priče.\n\fNova priča.", "Kraj priče.\n\nNova priča."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chapters := g.splitOnHeadings(tc.text)
+			if len(chapters) != 1 || chapters[0].Content != tc.want {
+				t.Errorf("got %+v, want %q", chapters, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitOnHeadingsDropsPageNumberAtPageBreak(t *testing.T) {
+	g := newGenerator()
+	var b strings.Builder
+	for i := 1; i <= 8; i++ {
+		b.WriteString("Tekst koji se nastavlja i\n\n" + strconv.Itoa(i) + "\n\f")
+	}
+	chapters := g.splitIntoChapters(b.String())
+	content := chapters[0].Content
+	if strings.Contains(content, "\n\n") || strings.ContainsAny(content, "12345678\f") {
+		t.Errorf("page numbers or breaks left in text: %q", content)
+	}
+}
+
+func TestSplitOnHeadingsDropsTableOfContents(t *testing.T) {
+	g := newGenerator()
+	for name, text := range map[string]string{
+		"at the end":   "1.\nPrvi tekst.\n2.\nDrugi tekst.\n3.\nTreći tekst.\n\nSadržaj\n1.\n2.\n3.\n",
+		"at the start": "Sadržaj\n1.\n2.\n3.\n\n1.\nPrvi tekst.\n2.\nDrugi tekst.\n3.\nTreći tekst.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			chapters := g.splitOnHeadings(text)
+			if len(chapters) != 3 {
+				t.Fatalf("expected 3 chapters, got %d: %+v", len(chapters), chapters)
+			}
+			for _, ch := range chapters {
+				if strings.Contains(ch.Content, "Sadržaj") {
+					t.Errorf("table of contents left in %q", ch.Content)
+				}
+			}
+			if chapters[2].Content != "Treći tekst." {
+				t.Errorf("last chapter = %q", chapters[2].Content)
+			}
+		})
 	}
 }
 
@@ -337,7 +419,7 @@ func TestProcessFootnotesStripsFootnotesAcrossPages(t *testing.T) {
 	for i := 0; i < 18; i++ {
 		p2lines = append(p2lines, "Body text.")
 	}
-	p2lines = append(p2lines, "More body.")
+	p2lines = append(p2lines, "More body1.")
 	p2lines = append(p2lines, "Another line.")
 	p2lines = append(p2lines, "1")
 	p2lines = append(p2lines, "Footnote content here.")
